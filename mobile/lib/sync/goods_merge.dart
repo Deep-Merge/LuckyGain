@@ -167,8 +167,16 @@ List<Map<String, dynamic>> syncRecords(Database db, List<String> ids) {
 
 SyncCounts applyIncomingGoods(
   Database db,
-  List<Map<String, dynamic>> records,
-) {
+  List<Map<String, dynamic>> records, {
+  Set<String> peerIds = const {},
+}) {
+  // Goods the computer also has by id are never twins; identical purchases
+  // stay separate goods.
+  final notTwins = <String>{
+    ...peerIds,
+    for (final record in records)
+      '${(record['good'] as Map?)?['id'] ?? ''}'.trim(),
+  };
   var inserted = 0;
   var updated = 0;
   var unchanged = 0;
@@ -181,12 +189,10 @@ SyncCounts applyIncomingGoods(
       if (id.isEmpty) continue;
       var current = db.select('SELECT * FROM goods WHERE id = ?', [id]);
       if (current.isEmpty) {
-        current = _findTwin(db, good);
-        if (current.isNotEmpty) {
-          current = db.select(
-            'SELECT * FROM goods WHERE id = ?',
-            [current.first['id']],
-          );
+        final twinId = _findTwin(db, good, notTwins);
+        if (twinId != null) {
+          notTwins.add(twinId);
+          current = db.select('SELECT * FROM goods WHERE id = ?', [twinId]);
         }
       }
       final purse = [
@@ -299,20 +305,23 @@ String _goodTitle(Map<String, dynamic> good) {
   return title.isEmpty ? 'Untitled' : title;
 }
 
-ResultSet _findTwin(Database db, Map<String, dynamic> good) {
+/// The same good saved here under another id, skipping [notTwins].
+String? _findTwin(
+  Database db,
+  Map<String, dynamic> good,
+  Set<String> notTwins,
+) {
   final title = '${good['title'] ?? ''}'.trim();
   final purchasedOn = '${good['purchased_on'] ?? ''}'.trim();
-  if (title.isEmpty || purchasedOn.isEmpty) {
-    return db.select('SELECT id, updated_at FROM goods WHERE 0');
-  }
-  return db.select(
+  if (title.isEmpty || purchasedOn.isEmpty) return null;
+  final rows = db.select(
     '''
-    SELECT id, updated_at, soft_deleted FROM goods
+    SELECT id FROM goods
     WHERE lower(trim(title)) = lower(?)
       AND purchased_on = ?
       AND price_cents = ?
       AND lower(trim(for_whom)) = lower(?)
-    LIMIT 1
+    ORDER BY created_at, id
     ''',
     [
       title,
@@ -321,6 +330,11 @@ ResultSet _findTwin(Database db, Map<String, dynamic> good) {
       '${good['for_whom'] ?? ''}'.trim(),
     ],
   );
+  for (final row in rows) {
+    final id = '${row['id']}';
+    if (!notTwins.contains(id)) return id;
+  }
+  return null;
 }
 
 Map<String, dynamic> _plain(Map<String, Object?> row) {

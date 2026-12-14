@@ -22,10 +22,11 @@ export async function syncConnectedPhone(
     catalog: readSyncCatalog,
     cash: readCashEntries,
     records: readSyncRecords,
-    apply: async (records) =>
+    apply: async (records, peerIds) =>
       applySyncedGoods(
         records.map((record) => record.good),
         records.flatMap((record) => record.purse),
+        peerIds,
       ),
     applyCash: applySyncedCash,
     onProgress,

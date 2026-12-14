@@ -236,7 +236,11 @@ Future<SyncOutcome> runPhoneSync({
       : await _receiveThenSend(link, onProgress, outgoing, wanted.length);
 
   _report(onProgress, 'save', 'Saving', 'Writing the newer goods', 0.92);
-  final took = applyIncomingGoods(db, incoming);
+  final took = applyIncomingGoods(
+    db,
+    incoming,
+    peerIds: {for (final item in remote) '${item['id']}'},
+  );
   if (catalog['cash'] is List) {
     applyIncomingCash(db, [
       for (final row in catalog['cash'] as List)
@@ -395,16 +399,23 @@ List<String> _idsNeeded(
   List<Map<String, dynamic>> remote,
 ) {
   final mine = {for (final item in local) '${item['id']}': item};
-  final twins = <String, Map<String, dynamic>>{};
+  final remoteIds = {for (final item in remote) '${item['id']}'};
+  // A "twin" is the same good saved under another id here. Only goods the
+  // computer does not already have by id can be twins, and each pairs once:
+  // two identical purchases (same title, day, price, whom) stay two.
+  final twins = <String, List<Map<String, dynamic>>>{};
   for (final item in local) {
+    if (remoteIds.contains('${item['id']}')) continue;
     final key = _identity(item);
-    if (key.isEmpty || twins.containsKey(key)) continue;
-    twins[key] = item;
+    if (key.isEmpty) continue;
+    (twins[key] ??= []).add(item);
   }
   final ids = <String>[];
   for (final item in remote) {
     final id = '${item['id']}';
-    final current = mine[id] ?? twins[_identity(item)];
+    final pool = twins[_identity(item)];
+    final current =
+        mine[id] ?? (pool == null || pool.isEmpty ? null : pool.removeAt(0));
     if (current == null) {
       if (item['deleted'] != true) ids.add(id);
       continue;

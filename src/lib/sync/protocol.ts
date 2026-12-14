@@ -132,15 +132,23 @@ export function idsNeeded(
   opts: { preferRemoteLive?: boolean } = {},
 ): string[] {
   const mine = new Map(local.map((item) => [item.id, item]));
-  const twins = new Map<string, CatalogItem>();
+  const remoteIds = new Set(remote.map((item) => item.id));
+  // A "twin" is the same good saved under another id on this side. Only goods
+  // the other side does not already have by id can be twins, and each pairs
+  // once — two identical purchases (same title, day, price, whom) stay two.
+  const twins = new Map<string, CatalogItem[]>();
   for (const item of local) {
+    if (remoteIds.has(item.id)) continue;
     const key = goodsIdentity(item);
-    if (!key || twins.has(key)) continue;
-    twins.set(key, item);
+    if (!key) continue;
+    const list = twins.get(key);
+    if (list) list.push(item);
+    else twins.set(key, [item]);
   }
   const ids: string[] = [];
   for (const item of remote) {
-    const current = mine.get(item.id) ?? twins.get(goodsIdentity(item));
+    const current =
+      mine.get(item.id) ?? twins.get(goodsIdentity(item))?.shift();
     if (!current) {
       if (!item.deleted) ids.push(item.id);
       continue;
@@ -274,7 +282,8 @@ export type SyncSide = {
   catalog: () => CatalogItem[];
   cash?: () => Array<Record<string, unknown>>;
   records: (ids: string[]) => SyncRecord[];
-  apply: (records: SyncRecord[]) => Promise<SyncCounts>;
+  /** `peerIds`: every good id the other side has, so true duplicates are kept. */
+  apply: (records: SyncRecord[], peerIds: Set<string>) => Promise<SyncCounts>;
   applyCash?: (entries: Array<Record<string, unknown>>) => Promise<void> | void;
   onProgress?: (progress: SyncProgress) => void;
 };
@@ -328,7 +337,10 @@ export async function runGoodsSync(side: SyncSide): Promise<{
     : await receiveThenSend(side, progress, outgoing, wanted.length);
 
   report(progress, "save", "Saving", "Writing the newer goods", 0.92);
-  const took = await side.apply(incoming);
+  const took = await side.apply(
+    incoming,
+    new Set(catalog.goods.map((item) => item.id)),
+  );
   await side.applyCash?.(catalog.cash ?? []);
   const peer = await exchange(
     side,

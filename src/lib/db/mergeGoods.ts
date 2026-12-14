@@ -53,6 +53,7 @@ type Row = Record<string, string | number | Uint8Array | null>;
 export function mergeGoodsInto(
   live: Database,
   incoming: Database,
+  opts: { peerIds?: ReadonlySet<string> } = {},
 ): GoodsMergeResult {
   if (!hasTable(incoming, "goods")) {
     throw new Error("This backup has no goods to merge");
@@ -64,8 +65,14 @@ export function mergeGoodsInto(
   }
 
   const liveGoods = indexById(selectAll(live, "goods"));
-  const liveTwins = indexByIdentity(selectAll(live, "goods"));
   const incomingGoods = selectAll(incoming, "goods");
+  // Goods the other side also has by id are never twins: identical purchases
+  // (same title, day, price, whom) are separate goods and must stay separate.
+  const peerIds = new Set<string>(opts.peerIds ?? []);
+  for (const row of incomingGoods) peerIds.add(text(row.id));
+  const liveTwins = indexByIdentity(
+    selectAll(live, "goods").filter((row) => !peerIds.has(text(row.id))),
+  );
   const purseCols = sharedColumns(live, incoming, "purse_entries", PURSE_FIELDS);
   const canCopyPurse =
     purseCols.includes("id") &&
@@ -87,7 +94,7 @@ export function mergeGoodsInto(
   for (const row of incomingGoods) {
     const id = text(row.id);
     if (!id) continue;
-    const current = liveGoods.get(id) ?? liveTwins.get(identityKey(row));
+    const current = liveGoods.get(id) ?? takeTwin(liveTwins, identityKey(row));
     if (!current) {
       if (flag(row.soft_deleted)) {
         result.unchanged += 1;
@@ -96,8 +103,6 @@ export function mergeGoodsInto(
       insertRow(live, "goods", ["id", ...goodsCols], { ...row, id });
       replacePurse(live, id, incomingPurse.get(id) ?? [], purseCols, canCopyPurse);
       liveGoods.set(id, row);
-      const twin = identityKey(row);
-      if (twin) liveTwins.set(twin, { ...row, id });
       result.inserted += 1;
       result.changes.push({ title: goodTitle(row), action: "added" });
       continue;
@@ -199,13 +204,22 @@ function indexById(rows: Row[]): Map<string, Row> {
   return map;
 }
 
-function indexByIdentity(rows: Row[]): Map<string, Row> {
-  const map = new Map<string, Row>();
+function indexByIdentity(rows: Row[]): Map<string, Row[]> {
+  const map = new Map<string, Row[]>();
   for (const row of rows) {
     const key = identityKey(row);
-    if (key && !map.has(key)) map.set(key, row);
+    if (!key) continue;
+    const list = map.get(key);
+    if (list) list.push(row);
+    else map.set(key, [row]);
   }
   return map;
+}
+
+/** Each local twin pairs with at most one incoming good. */
+function takeTwin(map: Map<string, Row[]>, key: string): Row | undefined {
+  if (!key) return undefined;
+  return map.get(key)?.shift();
 }
 
 function sameGoodBody(local: Row, incoming: Row): boolean {

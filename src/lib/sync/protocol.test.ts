@@ -62,6 +62,27 @@ describe("goods sync protocol", () => {
     expect(idsNeeded(local, remote)).toEqual([]);
   });
 
+  it("keeps two identical purchases as two goods", () => {
+    const eyemask = (id: string): CatalogItem => ({
+      id,
+      updatedAt: "2026-08-09 03:37:00",
+      deleted: false,
+      title: "Eyemask",
+      purchasedOn: "2026-06-18",
+      priceCents: 19900,
+      forWhom: "jackie",
+    });
+    // The phone has one; the computer has both. The phone must ask for the
+    // second, not treat it as the same good under another id.
+    expect(idsNeeded([eyemask("a")], [eyemask("a"), eyemask("b")])).toEqual([
+      "b",
+    ]);
+    // And a lone twin pairs only once.
+    expect(idsNeeded([eyemask("x")], [eyemask("a"), eyemask("b")])).toEqual([
+      "b",
+    ]);
+  });
+
   it("does not ask for a good that is the same except the timestamp", () => {
     const local: CatalogItem[] = [
       {

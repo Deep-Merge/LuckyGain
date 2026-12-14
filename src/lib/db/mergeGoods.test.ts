@@ -62,6 +62,28 @@ function one(db: Database, sql: string, params: Array<string | number> = []) {
 }
 
 describe("mergeGoodsInto", () => {
+  it("adds a second identical purchase instead of merging it", async () => {
+    const SQL = await openSql();
+    const live = new SQL.Database();
+    const incoming = new SQL.Database();
+    schema(live);
+    schema(incoming);
+    const insert = (db: typeof live, id: string, at: string) =>
+      db.run(
+        `INSERT INTO goods
+          (id, title, price_cents, purchased_on, for_whom, enabled, soft_deleted, created_at, updated_at)
+         VALUES (?, 'Socks(UA)', 7900, '2026-03-25', 'jackie', 1, 0, '2026-08-09 02:51:24', ?)`,
+        [id, at],
+      );
+    insert(live, "s1", "2026-08-09 08:07:36");
+    insert(incoming, "s2", "2026-08-09 08:07:30");
+
+    const result = mergeGoodsInto(live, incoming, { peerIds: new Set(["s1", "s2"]) });
+    expect(result.inserted).toBe(1);
+    const ids = live.exec("SELECT id FROM goods ORDER BY id")[0]?.values.flat();
+    expect(ids).toEqual(["s1", "s2"]);
+  });
+
   it("takes newer phone goods and leaves computer projects alone", async () => {
     const SQL = await openSql();
     const live = new SQL.Database();

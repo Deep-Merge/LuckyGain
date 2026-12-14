@@ -911,6 +911,7 @@ export function applySyncedCash(entries: Array<Record<string, unknown>>): void {
 export async function applySyncedGoods(
   goods: Array<Record<string, unknown>>,
   purse: Array<Record<string, unknown>>,
+  peerIds?: ReadonlySet<string>,
 ): Promise<GoodsMergeResult> {
   if (!goods.length) {
     return { inserted: 0, updated: 0, unchanged: 0, changes: [] };
@@ -959,7 +960,7 @@ export async function applySyncedGoods(
       changes: [],
     };
     withTransaction(() => {
-      result = mergeGoodsInto(getDb(), incoming);
+      result = mergeGoodsInto(getDb(), incoming, { peerIds });
     });
     return result;
   } finally {
