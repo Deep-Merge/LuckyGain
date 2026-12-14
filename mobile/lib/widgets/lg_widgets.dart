@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../db/ledger_store.dart';
+import '../money.dart';
 import '../theme/lg_colors.dart';
 
 class LgCard extends StatelessWidget {
@@ -78,6 +80,281 @@ class LgTitle extends StatelessWidget {
         height: 1.15,
         color: Lg.charcoal,
       ),
+    );
+  }
+}
+
+class LgWalletCard extends StatelessWidget {
+  const LgWalletCard({
+    super.key,
+    required this.cents,
+    this.caption = 'Current on this phone',
+    this.monthInCents,
+    this.monthLabel,
+  });
+
+  final int cents;
+  final String caption;
+  final int? monthInCents;
+  final String? monthLabel;
+
+  @override
+  Widget build(BuildContext context) {
+    final tone = cents >= 0 ? Lg.emerald : Lg.coral;
+    return LgCard(
+      color: const Color(0xFFFFFBF4),
+      borderColor: const Color(0x66C19A55),
+      padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
+      child: Row(
+        children: [
+          Container(
+            width: 40,
+            height: 40,
+            decoration: BoxDecoration(
+              color: Lg.goldSoft,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: const Icon(
+              Icons.account_balance_wallet_outlined,
+              size: 20,
+              color: Lg.goldDark,
+            ),
+          ),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const LgEyebrow('Wallet'),
+                const SizedBox(height: 4),
+                Text(
+                  formatYuan(cents),
+                  style: TextStyle(
+                    fontFamily: Lg.display,
+                    fontSize: 26,
+                    fontWeight: FontWeight.w600,
+                    height: 1.1,
+                    letterSpacing: -0.4,
+                    color: tone,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  monthInCents == null
+                      ? caption
+                      : '${monthLabel ?? 'This month'} in · ${formatYuanSigned(monthInCents!)}',
+                  style: const TextStyle(
+                    fontFamily: Lg.sans,
+                    fontSize: 12,
+                    color: Lg.muted,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class LgWalletStep extends StatelessWidget {
+  const LgWalletStep({
+    super.key,
+    required this.beforeCents,
+    required this.afterCents,
+  });
+
+  final int beforeCents;
+  final int afterCents;
+
+  @override
+  Widget build(BuildContext context) {
+    const base = TextStyle(
+      fontFamily: Lg.sans,
+      fontSize: 12,
+      fontWeight: FontWeight.w600,
+      color: Lg.muted,
+      fontFeatures: [FontFeature.tabularFigures()],
+    );
+    return Text.rich(
+      TextSpan(
+        style: base,
+        children: [
+          TextSpan(text: formatYuan(beforeCents)),
+          const TextSpan(text: '→'),
+          TextSpan(
+            text: formatYuan(afterCents),
+            style: base.copyWith(
+              color: afterCents >= 0 ? Lg.emerald : Lg.coral,
+            ),
+          ),
+        ],
+      ),
+      maxLines: 1,
+    );
+  }
+}
+
+class LgRefundCard extends StatelessWidget {
+  const LgRefundCard({
+    super.key,
+    required this.refund,
+    this.compact = false,
+    this.walletBeforeCents,
+    this.walletAfterCents,
+  });
+
+  final ReturnRefund refund;
+  final bool compact;
+  final int? walletBeforeCents;
+  final int? walletAfterCents;
+
+  @override
+  Widget build(BuildContext context) {
+    final date = refund.occurredOn;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: const Color(0xFFF4F8FC),
+        borderRadius: BorderRadius.circular(compact ? 14 : 18),
+        border: Border.all(color: const Color(0x334F87D4)),
+      ),
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          compact ? 12 : 14,
+          compact ? 10 : 12,
+          compact ? 12 : 14,
+          compact ? 10 : 12,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Lg.emeraldSoft,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(
+                      color: Lg.emerald.withValues(alpha: 0.28),
+                    ),
+                  ),
+                  child: const Text(
+                    'Returned',
+                    style: TextStyle(
+                      fontFamily: Lg.sans,
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: 0.3,
+                      color: Lg.emerald,
+                    ),
+                  ),
+                ),
+                if (date != null) ...[
+                  const SizedBox(width: 8),
+                  Text(
+                    formatDotDate(date),
+                    style: const TextStyle(
+                      fontFamily: Lg.sans,
+                      fontSize: 11.5,
+                      color: Lg.muted,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+            SizedBox(height: compact ? 8 : 10),
+            _RefundLine(
+              label: 'Refund',
+              hint: 'Back to wallet',
+              amount: refund.refundCents,
+              color: Lg.azure,
+            ),
+            if (refund.feeCents > 0) ...[
+              const SizedBox(height: 8),
+              _RefundLine(
+                label: 'Retrieve fee',
+                hint: 'Kept from the refund',
+                amount: -refund.feeCents,
+                color: Lg.coral,
+              ),
+            ],
+            if (walletBeforeCents != null && walletAfterCents != null) ...[
+              const SizedBox(height: 6),
+              Align(
+                alignment: Alignment.centerRight,
+                child: LgWalletStep(
+                  beforeCents: walletBeforeCents!,
+                  afterCents: walletAfterCents!,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _RefundLine extends StatelessWidget {
+  const _RefundLine({
+    required this.label,
+    required this.hint,
+    required this.amount,
+    required this.color,
+  });
+
+  final String label;
+  final String hint;
+  final int amount;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                label,
+                style: TextStyle(
+                  fontFamily: Lg.sans,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: color,
+                ),
+              ),
+              const SizedBox(height: 1),
+              Text(
+                hint,
+                style: const TextStyle(
+                  fontFamily: Lg.sans,
+                  fontSize: 11,
+                  color: Lg.muted,
+                ),
+              ),
+            ],
+          ),
+        ),
+        Text(
+          formatYuanSigned(amount),
+          style: TextStyle(
+            fontFamily: Lg.sans,
+            fontSize: 13.5,
+            fontWeight: FontWeight.w600,
+            color: color,
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+        ),
+      ],
     );
   }
 }

@@ -1,5 +1,6 @@
-import { applySyncedGoods } from "@/lib/db/client";
-import { readSyncCatalog, readSyncRecords } from "./localGoods";
+import { applySyncedCash, applySyncedGoods } from "@/lib/db/client";
+import { recipientsForSync } from "@/lib/db/recipients";
+import { readCashEntries, readSyncCatalog, readSyncRecords } from "./localGoods";
 import { runGoodsSync, type SyncMessage, type SyncProgress } from "./protocol";
 
 type SyncLink = {
@@ -16,14 +17,16 @@ export async function syncConnectedPhone(
     send: (message) => link.send(message),
     receive: () => link.receive(),
     lead,
-    hello: { name: "computer", mtu: 23 },
+    hello: { name: "computer", mtu: 23, recipients: recipientsForSync },
     catalog: readSyncCatalog,
+    cash: readCashEntries,
     records: readSyncRecords,
     apply: async (records) =>
       applySyncedGoods(
         records.map((record) => record.good),
         records.flatMap((record) => record.purse),
       ),
+    applyCash: applySyncedCash,
     onProgress,
   });
 }

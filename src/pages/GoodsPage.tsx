@@ -5,11 +5,13 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import { format, parse } from "date-fns";
 import { useSearchParams } from "react-router-dom";
 import {
   Briefcase,
+  CalendarDays,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -42,7 +44,6 @@ import {
 import {
   GOODS_CATEGORIES,
   GOODS_CATEGORY_LABEL,
-  GOODS_WHOM_OPTIONS,
   displayWhom,
   isGoodEnabled,
   isReturnedGood,
@@ -63,9 +64,14 @@ import {
   type PurseMonthCard,
 } from "@/lib/db/purse";
 import { inferGoodsCategory } from "@/lib/db/purseSeed";
+import {
+  recipientLabel,
+  type GoodsRecipient,
+} from "@/lib/db/recipients";
 import { compressImageFile } from "@/lib/image";
 import { fromCents } from "@/lib/money";
 import { Money, Panel } from "@/components/ui/primitives";
+import { Dropdown } from "@/components/ui/Dropdown";
 import { cn } from "@/lib/cn";
 
 const CATEGORY_ICON: Record<GoodsCategory, LucideIcon> = {
@@ -99,13 +105,6 @@ const MONTH_BUTTONS = [
   { num: 1, short: "Jan" },
 ] as const;
 
-const WHOM_LABEL: Record<GoodsWhomOption, string> = {
-  me: "Me",
-  jackie: "Jackie",
-  family: "Family",
-  chuck: "Chuck",
-};
-
 const easePremium = [0.22, 1, 0.36, 1] as const;
 
 const GOODS_SUMMARY_OPEN_KEY = "luckygain.goods.summaryOpen";
@@ -131,11 +130,7 @@ function emptyMonth(month: string): PurseMonthCard {
     goodsSpendCents: 0,
     netCents: 0,
     goodsCount: 0,
-    byWhom: GOODS_WHOM_OPTIONS.map((whom) => ({
-      whom,
-      spendCents: 0,
-      count: 0,
-    })),
+    byWhom: [],
     goods: [],
     incomeEntries: [],
     cashEntries: [],
@@ -245,28 +240,31 @@ function returnFeeForGood(
   );
 }
 
-/** Full spend by Me / Jackie / Family — includes Self / outside-wallet goods. */
-function byWhomFull(goods: GoodItem[]) {
+/**
+ * Full spend per whom — includes Self / outside-wallet goods. Lists every
+ * active whom, plus removed ones only when they still have goods.
+ */
+function byWhomFull(goods: GoodItem[], recipients: GoodsRecipient[]) {
   const map = new Map<
     GoodsWhomOption,
     { spendCents: number; count: number }
   >();
-  for (const w of GOODS_WHOM_OPTIONS) {
-    map.set(w, { spendCents: 0, count: 0 });
+  for (const r of recipients) {
+    if (r.active) map.set(r.id, { spendCents: 0, count: 0 });
   }
   for (const g of goods) {
     if (!isGoodEnabled(g)) continue;
     // Count on original purchase only (avoid double-count when also listed for return month).
     const whom = displayWhom(g);
-    const slot = map.get(whom)!;
+    let slot = map.get(whom);
+    if (!slot) {
+      slot = { spendCents: 0, count: 0 };
+      map.set(whom, slot);
+    }
     slot.spendCents += g.priceCents;
     slot.count += 1;
   }
-  return GOODS_WHOM_OPTIONS.map((whom) => ({
-    whom,
-    spendCents: map.get(whom)!.spendCents,
-    count: map.get(whom)!.count,
-  }));
+  return [...map.entries()].map(([whom, v]) => ({ whom, ...v }));
 }
 
 type CashDraft = {
@@ -292,6 +290,7 @@ export function GoodsPage({
   onReturnGood,
   onUpdateReturnFee,
   onSetGoodEnabled,
+  onSetGoodArrived,
 }: {
   board: PurseBoard;
   onAddCash: (input: {
@@ -317,6 +316,7 @@ export function GoodsPage({
     notes?: string | null;
     imageDataUrl?: string | null;
     enabled?: boolean;
+    arrived?: boolean;
     comment?: string | null;
     calledPriceYuan?: number | null;
   }) => void;
@@ -331,6 +331,7 @@ export function GoodsPage({
     notes?: string | null;
     imageDataUrl?: string | null;
     enabled?: boolean;
+    arrived?: boolean;
     comment?: string | null;
     calledPriceYuan?: number | null;
   }) => void;
@@ -346,6 +347,7 @@ export function GoodsPage({
     returnedOn?: string;
   }) => void;
   onSetGoodEnabled: (id: string, enabled: boolean) => void;
+  onSetGoodArrived: (id: string, arrived: boolean) => void;
 }) {
   const [searchParams, setSearchParams] = useSearchParams();
   const focusGoodId = searchParams.get("good");
@@ -362,6 +364,7 @@ export function GoodsPage({
   } | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [zoomSrc, setZoomSrc] = useState<string | null>(null);
+  const [arriveAsk, setArriveAsk] = useState<string | null>(null);
   const [dateSort, setDateSort] = useState<"asc" | "desc">("desc");
   const [selectedGoodId, setSelectedGoodId] = useState<string | null>(null);
   const [checkedGoodIds, setCheckedGoodIds] = useState<Set<string>>(
@@ -375,6 +378,10 @@ export function GoodsPage({
     }
   });
   const [whomFilter, setWhomFilter] = useState<WhomFilter>("all");
+  /** Year/month picker is hidden until the month button is clicked. */
+  const [periodOpen, setPeriodOpen] = useState(false);
+  const whomLabel = (id: string) => recipientLabel(board.recipients, id);
+  const activeRecipients = board.recipients.filter((r) => r.active);
   const pendingScrollGoodIdRef = useRef<string | null>(null);
   const [focusScrollToken, setFocusScrollToken] = useState(0);
 
@@ -452,6 +459,21 @@ export function GoodsPage({
   const selected =
     byMonth.get(activeMonth) ?? emptyMonth(activeMonth);
 
+  function pickMonth(month: string) {
+    setYear(Number(month.slice(0, 4)));
+    setActiveMonth(month);
+  }
+
+  function stepMonth(delta: -1 | 1) {
+    const y = Number(activeMonth.slice(0, 4));
+    const m = Number(activeMonth.slice(5, 7)) + delta;
+    const next =
+      m < 1 ? monthKey(y - 1, 12) : m > 12 ? monthKey(y + 1, 1) : monthKey(y, m);
+    const ny = Number(next.slice(0, 4));
+    if (ny < yearBounds.min || ny > yearBounds.max) return;
+    pickMonth(next);
+  }
+
   const disabledIds = useMemo(
     () => disabledGoodIds(board.goods),
     [board.goods],
@@ -482,7 +504,7 @@ export function GoodsPage({
       countsTowardWallet(e, disabledIds),
   );
   const walletNetCents = walletInCents - walletGoodsSpendCents - monthReturnFeeCents;
-  const byWhomRows = byWhomFull(monthPurchaseGoods);
+  const byWhomRows = byWhomFull(monthPurchaseGoods, board.recipients);
   const byWhomTotalCents = byWhomRows.reduce((s, r) => s + r.spendCents, 0);
   const byWhomTotalCount = byWhomRows.reduce((s, r) => s + r.count, 0);
 
@@ -823,6 +845,24 @@ export function GoodsPage({
     });
   }
 
+  /** Sums for checked goods: price (first) and called price (second). */
+  const checkedTotals = useMemo(() => {
+    let count = 0;
+    let priceCents = 0;
+    let calledCents = 0;
+    let calledCount = 0;
+    for (const g of board.goods) {
+      if (!checkedGoodIds.has(g.id)) continue;
+      count += 1;
+      priceCents += g.priceCents;
+      if (g.calledPriceCents != null) {
+        calledCents += g.calledPriceCents;
+        calledCount += 1;
+      }
+    }
+    return { count, priceCents, calledCents, calledCount };
+  }, [board.goods, checkedGoodIds]);
+
   const todayKey = format(new Date(), "yyyy-MM-dd");
 
   useEffect(() => {
@@ -850,116 +890,6 @@ export function GoodsPage({
   return (
     <div className="space-y-4">
       <div className="flex flex-col gap-4 xl:flex-row xl:items-start xl:gap-4">
-        <aside className="w-full shrink-0 xl:sticky xl:top-0 xl:w-[248px]">
-          <div className="rounded-2xl border border-line/80 bg-white/55 p-2.5">
-            <div className="goods-year-bar">
-              <button
-                type="button"
-                onClick={() => {
-                  setYear((y) => {
-                    const next = Math.max(yearBounds.min, y - 1);
-                    setActiveMonth(
-                      monthKey(next, Number(activeMonth.slice(5, 7))),
-                    );
-                    return next;
-                  });
-                }}
-                disabled={year <= yearBounds.min}
-                className="pressable inline-flex h-7 w-7 items-center justify-center rounded-lg text-white/70 hover:bg-white/12 hover:text-white disabled:opacity-25"
-                aria-label="Previous year"
-              >
-                <ChevronLeft className="h-4 w-4" />
-              </button>
-              <div className="font-display text-[20px] font-semibold tracking-tight text-white tabular">
-                {year}
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setYear((y) => {
-                    const next = Math.min(yearBounds.max, y + 1);
-                    setActiveMonth(
-                      monthKey(next, Number(activeMonth.slice(5, 7))),
-                    );
-                    return next;
-                  });
-                }}
-                disabled={year >= yearBounds.max}
-                className="pressable inline-flex h-7 w-7 items-center justify-center rounded-lg text-white/70 hover:bg-white/12 hover:text-white disabled:opacity-25"
-                aria-label="Next year"
-              >
-                <ChevronRight className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="space-y-0.5">
-              {MONTH_BUTTONS.map(({ num, short }) => {
-                const key = monthKey(year, num);
-                const card = byMonth.get(key);
-                const active = key === activeMonth;
-                const isCurrent = key === currentMonthKey;
-                const count = card?.goodsCount ?? 0;
-                const walletIn = card ? walletIncomeCents(card) : 0;
-                const monthPurchases = purchasesInMonth(card?.goods ?? [], key);
-                const walletSpendCents = walletGoodsCents(monthPurchases);
-                const selfSpendCents = selfGoodsSpendCents(monthPurchases);
-                const hasData = Boolean(
-                  card && (card.goodsCount > 0 || walletIn > 0),
-                );
-                return (
-                  <button
-                    key={key}
-                    type="button"
-                    onClick={() => setActiveMonth(key)}
-                    className={cn(
-                      "chip relative flex w-full flex-col items-stretch gap-0.5 overflow-hidden rounded-lg px-2.5 py-2 text-left",
-                      active
-                        ? "bg-[color-mix(in_srgb,var(--color-gold-soft)_78%,white)] text-charcoal ring-1 ring-gold/45"
-                        : hasData
-                          ? "text-charcoal hover:bg-ivory-deep"
-                          : "text-muted/70 hover:bg-ivory-deep/70 hover:text-muted",
-                    )}
-                  >
-                    {active ? (
-                      <span
-                        aria-hidden
-                        className="absolute inset-y-1.5 left-1 w-[3px] rounded-full bg-azure"
-                      />
-                    ) : null}
-                    <div className="flex items-center justify-between gap-2 pl-1">
-                      <span className="text-[12.5px] font-semibold tracking-tight">
-                        {short}
-                        {isCurrent ? (
-                          <span
-                            className={cn(
-                              "ml-1 text-[10px]",
-                              active ? "text-azure" : "text-gold-dark",
-                            )}
-                          >
-                            ·
-                          </span>
-                        ) : null}
-                      </span>
-                      <span
-                        className={cn(
-                          "tabular text-[10.5px]",
-                          active ? "text-gold-dark/80" : "text-muted/80",
-                        )}
-                      >
-                        {hasData ? `${count} goods` : "—"}
-                      </span>
-                    </div>
-                    <MonthSpendSplit
-                      walletCents={walletSpendCents}
-                      selfCents={selfSpendCents}
-                      active={active}
-                    />
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </aside>
 
         {/* Column 2 — month summary (fully hidden so Activity can grow) */}
         {summaryOpen ? (
@@ -1068,7 +998,7 @@ export function GoodsPage({
                 >
                   <div>
                     <div className="text-[13px] font-semibold text-charcoal">
-                      {WHOM_LABEL[row.whom]}
+                      {whomLabel(row.whom)}
                     </div>
                     <div className="text-[11px] text-muted">
                       {row.count} purchase{row.count === 1 ? "" : "s"}
@@ -1205,7 +1135,7 @@ export function GoodsPage({
                   </div>
                 ) : whomFilterTotal.count > 0 ? (
                   <div className="goods-activity-header__balance">
-                    <span>{WHOM_LABEL[whomFilter]}</span>
+                    <span>{whomLabel(whomFilter)}</span>
                     <Money
                       currency="CNY"
                       cents={whomFilterTotal.cents}
@@ -1238,32 +1168,78 @@ export function GoodsPage({
 
             <div className="goods-activity-toolbar">
               <div className="goods-activity-toolbar__group">
-                <span className="goods-activity-toolbar__label">Whom</span>
-                <div
-                  className="goods-activity-segment"
-                  role="group"
-                  aria-label="Filter by person"
-                >
+                <span className="goods-activity-toolbar__label">Month</span>
+                <div className="relative flex items-center gap-1">
                   <button
                     type="button"
-                    onClick={() => setWhomFilter("all")}
-                    className="goods-activity-segment__btn pressable"
-                    aria-pressed={whomFilter === "all"}
+                    onClick={() => stepMonth(-1)}
+                    className="goods-period-step pressable"
+                    aria-label="Previous month"
                   >
-                    All
+                    <ChevronLeft className="h-3.5 w-3.5" />
                   </button>
-                  {GOODS_WHOM_OPTIONS.map((w) => (
-                    <button
-                      key={w}
-                      type="button"
-                      onClick={() => setWhomFilter(w)}
-                      className="goods-activity-segment__btn goods-activity-segment__btn--person pressable"
-                      aria-pressed={whomFilter === w}
-                    >
-                      {WHOM_LABEL[w]}
-                    </button>
-                  ))}
+                  <button
+                    type="button"
+                    onClick={() => setPeriodOpen((v) => !v)}
+                    className={cn(
+                      "goods-period-btn pressable",
+                      periodOpen && "goods-period-btn--open",
+                    )}
+                    aria-haspopup="dialog"
+                    aria-expanded={periodOpen}
+                  >
+                    <CalendarDays className="h-3.5 w-3.5 text-gold-dark" />
+                    <span className="tabular">{monthKeyLabel(activeMonth)}</span>
+                    <ChevronDown
+                      className={cn(
+                        "h-3.5 w-3.5 text-muted transition-transform duration-200",
+                        periodOpen && "rotate-180",
+                      )}
+                    />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => stepMonth(1)}
+                    className="goods-period-step pressable"
+                    aria-label="Next month"
+                  >
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                  <MonthPicker
+                    open={periodOpen}
+                    year={year}
+                    yearBounds={yearBounds}
+                    activeMonth={activeMonth}
+                    currentMonthKey={currentMonthKey}
+                    byMonth={byMonth}
+                    onYear={setYear}
+                    onPick={(m) => {
+                      pickMonth(m);
+                      setPeriodOpen(false);
+                    }}
+                    onClose={() => setPeriodOpen(false)}
+                  />
                 </div>
+              </div>
+
+              <div className="goods-activity-toolbar__divider" aria-hidden />
+
+              <div className="goods-activity-toolbar__group">
+                <span className="goods-activity-toolbar__label">Whom</span>
+                <Dropdown<string>
+                  ariaLabel="Filter by person"
+                  value={whomFilter}
+                  minWidth="9rem"
+                  onChange={(v) => setWhomFilter(v)}
+                  options={[
+                    { value: "all", label: "Everyone" },
+                    ...activeRecipients.map((r) => ({
+                      value: r.id,
+                      label: r.label,
+                      color: r.color,
+                    })),
+                  ]}
+                />
               </div>
 
               <div className="goods-activity-toolbar__divider" aria-hidden />
@@ -1295,6 +1271,55 @@ export function GoodsPage({
               </div>
             </div>
           </div>
+
+          {checkedTotals.count > 0 ? (
+            <div
+              className="goods-selection-bar sticky top-2 z-20 flex flex-wrap items-center gap-x-5 gap-y-2 rounded-xl border border-[color-mix(in_srgb,var(--color-gold)_45%,transparent)] bg-[linear-gradient(180deg,color-mix(in_srgb,var(--color-gold-soft)_70%,white),color-mix(in_srgb,var(--color-gold-soft)_40%,white))] px-4 py-2.5 shadow-[0_6px_18px_-10px_rgb(60_45_20/0.35)]"
+              role="status"
+              aria-live="polite"
+            >
+              <div className="text-[12.5px] font-semibold text-charcoal">
+                {checkedTotals.count} selected
+              </div>
+              <div className="flex items-baseline gap-2">
+                <span className="text-[10.5px] font-semibold tracking-[0.06em] text-muted uppercase">
+                  Price sum
+                </span>
+                <Money
+                  currency="CNY"
+                  cents={checkedTotals.priceCents}
+                  className="text-[15px] font-bold tabular text-charcoal"
+                />
+              </div>
+              <div className="flex items-baseline gap-2">
+                <span className="text-[10.5px] font-semibold tracking-[0.06em] text-muted uppercase">
+                  Called sum
+                </span>
+                <Money
+                  currency="CNY"
+                  cents={checkedTotals.calledCents}
+                  className="text-[15px] font-bold tabular text-[#7a5b1f]"
+                />
+                {checkedTotals.calledCount < checkedTotals.count ? (
+                  <span
+                    className="text-[11px] text-muted"
+                    title="Goods without a called price are not in the called sum"
+                  >
+                    ({checkedTotals.calledCount} of {checkedTotals.count} have
+                    one)
+                  </span>
+                ) : null}
+              </div>
+              <button
+                type="button"
+                onClick={() => setCheckedGoodIds(new Set())}
+                className="pressable ml-auto inline-flex h-7 items-center gap-1 rounded-lg border border-line/90 bg-white/80 px-2.5 text-[11.5px] font-semibold text-muted hover:text-charcoal"
+              >
+                <X className="h-3 w-3" />
+                Clear
+              </button>
+            </div>
+          ) : null}
 
           <Panel className="!overflow-hidden !p-0">
             <div className="overflow-x-auto">
@@ -1379,7 +1404,7 @@ export function GoodsPage({
                         className="px-4 py-8 text-center text-[13px] text-muted"
                       >
                         {whomFilter !== "all"
-                          ? `No goods for ${WHOM_LABEL[whomFilter]} in ${selected.label}.`
+                          ? `No goods for ${whomLabel(whomFilter)} in ${selected.label}.`
                           : `No wallet or goods activity for ${selected.label}.`}
                       </td>
                     </tr>
@@ -1627,6 +1652,19 @@ export function GoodsPage({
                                 <div className="line-clamp-2 text-[13px] font-medium text-charcoal">
                                   {row.good.title}
                                 </div>
+                                <ArrivedBadge
+                                  arrived={row.good.arrived}
+                                  asking={arriveAsk === row.good.id}
+                                  onAsk={() => setArriveAsk(row.good.id)}
+                                  onYes={() => {
+                                    onSetGoodArrived(
+                                      row.good.id,
+                                      !row.good.arrived,
+                                    );
+                                    setArriveAsk(null);
+                                  }}
+                                  onNo={() => setArriveAsk(null)}
+                                />
                                 {row.good.comment ? (
                                   <div className="mt-0.5 line-clamp-2 text-[11px] text-muted">
                                     {row.good.comment}
@@ -1649,7 +1687,7 @@ export function GoodsPage({
                           </td>
                           <td className="px-3 py-2.5">
                             <span className="goods-whom-pill">
-                              {WHOM_LABEL[displayWhom(row.good)]}
+                              {whomLabel(displayWhom(row.good))}
                             </span>
                           </td>
                           <td className="px-3 py-2.5">
@@ -1919,6 +1957,19 @@ export function GoodsPage({
                                 >
                                   {row.good.title}
                                 </span>
+                                <ArrivedBadge
+                                  arrived={row.good.arrived}
+                                  asking={arriveAsk === row.good.id}
+                                  onAsk={() => setArriveAsk(row.good.id)}
+                                  onYes={() => {
+                                    onSetGoodArrived(
+                                      row.good.id,
+                                      !row.good.arrived,
+                                    );
+                                    setArriveAsk(null);
+                                  }}
+                                  onNo={() => setArriveAsk(null)}
+                                />
                                 {row.good.comment ? (
                                   <div className="mt-0.5 line-clamp-2 text-[11px] text-muted">
                                     {row.good.comment}
@@ -1948,7 +1999,7 @@ export function GoodsPage({
                                 !row.affectsWallet && "goods-whom-pill--self",
                               )}
                             >
-                              {WHOM_LABEL[displayWhom(row.good)]}
+                              {whomLabel(displayWhom(row.good))}
                               {!row.affectsWallet ? (
                                 <span className="goods-whom-pill__self">
                                   Self
@@ -2159,7 +2210,7 @@ export function GoodsPage({
                         <tr className="border-t-2 border-line bg-ivory-deep/80">
                           <td className="px-3 py-3" colSpan={6}>
                             <div className="text-[13px] font-semibold text-charcoal">
-                              Total · {WHOM_LABEL[whomFilter]}
+                              Total · {whomLabel(whomFilter)}
                             </div>
                             <div className="text-[11px] text-muted">
                               {whomFilterTotal.count} item
@@ -2208,6 +2259,7 @@ export function GoodsPage({
       />
       <GoodDrawer
         draft={goodDraft}
+        recipients={board.recipients}
         onClose={() => setGoodDraft(null)}
         onSave={(data) => {
           if (goodDraft?.mode === "edit" && goodDraft.good) {
@@ -2412,6 +2464,94 @@ function CategoryPicker({
   );
 }
 
+function ArrivedBadge({
+  arrived,
+  asking,
+  onAsk,
+  onYes,
+  onNo,
+}: {
+  arrived: boolean;
+  asking: boolean;
+  onAsk: () => void;
+  onYes: () => void;
+  onNo: () => void;
+}) {
+  const stop = (event: { stopPropagation: () => void }) => {
+    event.stopPropagation();
+  };
+  if (asking) {
+    const next = arrived ? "waiting" : "arrived";
+    return (
+      <span
+        className="mt-1 inline-flex items-center gap-1 rounded-full border border-line bg-white py-0.5 pr-0.5 pl-2"
+        onClick={stop}
+        onDoubleClick={stop}
+      >
+        <span className="text-[10px] font-semibold tracking-[0.04em] text-charcoal">
+          Mark {next}?
+        </span>
+        <button
+          type="button"
+          onClick={(event) => {
+            stop(event);
+            onYes();
+          }}
+          className="rounded-full bg-charcoal px-2 py-0.5 text-[10px] font-semibold text-ivory"
+        >
+          Yes
+        </button>
+        <button
+          type="button"
+          onClick={(event) => {
+            stop(event);
+            onNo();
+          }}
+          className="rounded-full px-2 py-0.5 text-[10px] font-semibold text-muted hover:text-charcoal"
+        >
+          No
+        </button>
+      </span>
+    );
+  }
+  return (
+    <button
+      type="button"
+      onClick={(event) => {
+        stop(event);
+        onAsk();
+      }}
+      onDoubleClick={stop}
+      className={cn(
+        "mt-1 inline-flex rounded-full border px-2 py-0.5 text-[10px] font-semibold tracking-[0.08em] uppercase",
+        arrived
+          ? "border-emerald/35 bg-emerald-soft text-emerald"
+          : "border-coral/40 bg-coral-soft text-[#b56a5c]",
+      )}
+    >
+      {arrived ? "Arrived" : "Waiting"}
+    </button>
+  );
+}
+
+const photoPreviewSize = 188;
+
+function photoPreviewBox(anchor: {
+  top: number;
+  bottom: number;
+  center: number;
+}) {
+  const margin = 12;
+  let left = anchor.center - photoPreviewSize / 2;
+  let top = anchor.top - 10 - photoPreviewSize;
+  if (top < margin) top = anchor.bottom + 10;
+  const maxLeft = window.innerWidth - photoPreviewSize - margin;
+  const maxTop = window.innerHeight - photoPreviewSize - margin;
+  left = Math.min(Math.max(margin, left), Math.max(margin, maxLeft));
+  top = Math.min(Math.max(margin, top), Math.max(margin, maxTop));
+  return { top, left };
+}
+
 function GoodPhotoThumb({
   src,
   onZoom,
@@ -2421,7 +2561,8 @@ function GoodPhotoThumb({
 }) {
   const [anchor, setAnchor] = useState<{
     top: number;
-    left: number;
+    bottom: number;
+    center: number;
   } | null>(null);
 
   return (
@@ -2433,7 +2574,8 @@ function GoodPhotoThumb({
           const rect = e.currentTarget.getBoundingClientRect();
           setAnchor({
             top: rect.top,
-            left: rect.left + rect.width / 2,
+            bottom: rect.bottom,
+            center: rect.left + rect.width / 2,
           });
         }}
         onMouseLeave={() => setAnchor(null)}
@@ -2445,32 +2587,35 @@ function GoodPhotoThumb({
         aria-label="Zoom photo"
       >
         <img
+          decoding="async"
           src={src}
           alt=""
           className="h-9 w-9 rounded-lg object-cover ring-1 ring-line transition duration-200 hover:ring-emerald/40"
         />
       </button>
-      <AnimatePresence>
-        {anchor ? (
-          <motion.div
-            className="pointer-events-none fixed z-[80] -translate-x-1/2 -translate-y-full"
-            style={{
-              top: Math.max(12, anchor.top - 12),
-              left: anchor.left,
-            }}
-            initial={{ opacity: 0, scale: 0.9 }}
-            animate={{ opacity: 1, scale: 1 }}
-            exit={{ opacity: 0, scale: 0.94 }}
-            transition={{ duration: 0.16, ease: easePremium }}
-          >
-            <img
-              src={src}
-              alt=""
-              className="h-48 w-48 rounded-2xl object-cover shadow-[0_24px_48px_-18px_rgb(47_45_41/0.5)] ring-2 ring-white/90"
-            />
-          </motion.div>
-        ) : null}
-      </AnimatePresence>
+      {createPortal(
+        <AnimatePresence>
+          {anchor ? (
+            <motion.div
+              key="photo-preview"
+              className="pointer-events-none fixed z-[80]"
+              style={photoPreviewBox(anchor)}
+              initial={{ opacity: 0, scale: 0.96 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.98 }}
+              transition={{ duration: 0.16, ease: easePremium }}
+            >
+              <img
+                decoding="async"
+                src={src}
+                alt=""
+                className="h-[188px] w-[188px] rounded-xl bg-white object-contain p-1.5 shadow-[0_16px_36px_-18px_rgb(47_45_41/0.45)] ring-2 ring-white"
+              />
+            </motion.div>
+          ) : null}
+        </AnimatePresence>,
+        document.body,
+      )}
     </>
   );
 }
@@ -2494,7 +2639,7 @@ function ImageLightbox({
   return (
     <AnimatePresence>
       {src ? (
-        <div className="fixed inset-0 z-[90] flex items-center justify-center p-6">
+        <div className="fixed inset-0 z-[90] flex items-center justify-center">
           <motion.button
             type="button"
             aria-label="Close zoom"
@@ -2507,12 +2652,12 @@ function ImageLightbox({
           <motion.img
             src={src}
             alt=""
-            className="relative z-10 max-h-[min(88vh,920px)] max-w-[min(92vw,920px)] rounded-2xl object-contain shadow-2xl ring-1 ring-white/30"
+            className="relative z-10 h-dvh w-dvw cursor-pointer object-contain p-6"
             initial={{ opacity: 0, scale: 0.94 }}
             animate={{ opacity: 1, scale: 1 }}
             exit={{ opacity: 0, scale: 0.96 }}
             transition={{ duration: 0.22, ease: easePremium }}
-            onClick={(e) => e.stopPropagation()}
+            onClick={onClose}
           />
         </div>
       ) : null}
@@ -2581,6 +2726,144 @@ function displayUrl(url: string): string {
   } catch {
     return url.length > 28 ? `${url.slice(0, 28)}…` : url;
   }
+}
+
+/** Pop-down year + month picker for the Activity toolbar. */
+function MonthPicker({
+  open,
+  year,
+  yearBounds,
+  activeMonth,
+  currentMonthKey,
+  byMonth,
+  onYear,
+  onPick,
+  onClose,
+}: {
+  open: boolean;
+  year: number;
+  yearBounds: { min: number; max: number };
+  activeMonth: string;
+  currentMonthKey: string;
+  byMonth: Map<string, PurseMonthCard>;
+  onYear: (year: number) => void;
+  onPick: (month: string) => void;
+  onClose: () => void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    function onDown(e: MouseEvent) {
+      const el = ref.current;
+      if (!el) return;
+      // Clicks on the toggle button are handled by the button itself.
+      const toggle = el.parentElement;
+      if (toggle?.contains(e.target as Node)) return;
+      onClose();
+    }
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") onClose();
+    }
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open, onClose]);
+
+  const months = [...MONTH_BUTTONS].reverse();
+
+  return (
+    <AnimatePresence>
+      {open ? (
+        <motion.div
+          ref={ref}
+          role="dialog"
+          aria-label="Choose month"
+          initial={{ opacity: 0, y: -6, scale: 0.98 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          exit={{ opacity: 0, y: -6, scale: 0.98 }}
+          transition={{ duration: 0.18, ease: easePremium }}
+          className="goods-period-pop"
+        >
+          <div className="mb-2 flex items-center justify-between">
+            <button
+              type="button"
+              onClick={() => onYear(Math.max(yearBounds.min, year - 1))}
+              disabled={year <= yearBounds.min}
+              className="goods-period-step pressable"
+              aria-label="Previous year"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" />
+            </button>
+            <div className="font-display text-[16px] font-semibold tracking-tight text-charcoal tabular">
+              {year}
+            </div>
+            <button
+              type="button"
+              onClick={() => onYear(Math.min(yearBounds.max, year + 1))}
+              disabled={year >= yearBounds.max}
+              className="goods-period-step pressable"
+              aria-label="Next year"
+            >
+              <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="grid grid-cols-3 gap-1.5">
+            {months.map(({ num, short }) => {
+              const key = monthKey(year, num);
+              const card = byMonth.get(key);
+              const active = key === activeMonth;
+              const isCurrent = key === currentMonthKey;
+              const spend = walletGoodsCents(
+                purchasesInMonth(card?.goods ?? [], key),
+              ) +
+                selfGoodsSpendCents(purchasesInMonth(card?.goods ?? [], key));
+              const count = card?.goodsCount ?? 0;
+              const hasData = Boolean(
+                card && (card.goodsCount > 0 || walletIncomeCents(card) > 0),
+              );
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => onPick(key)}
+                  className={cn(
+                    "goods-period-cell pressable",
+                    active && "goods-period-cell--active",
+                    !hasData && "goods-period-cell--empty",
+                  )}
+                  aria-pressed={active}
+                >
+                  <span className="flex items-center gap-1 text-[12.5px] font-semibold tracking-tight">
+                    {short}
+                    {isCurrent ? (
+                      <span
+                        className="h-1.5 w-1.5 rounded-full bg-gold"
+                        title="This month"
+                      />
+                    ) : null}
+                  </span>
+                  <span className="text-[10.5px] tabular text-muted">
+                    {hasData ? `${count} goods` : "—"}
+                  </span>
+                  {spend > 0 ? (
+                    <Money
+                      currency="CNY"
+                      cents={spend}
+                      className="text-[10.5px] font-medium tabular text-muted"
+                    />
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
+        </motion.div>
+      ) : null}
+    </AnimatePresence>
+  );
 }
 
 function MonthSpendSplit({
@@ -2921,11 +3204,13 @@ function CashDrawer({
 
 function GoodDrawer({
   draft,
+  recipients,
   onClose,
   onSave,
   onZoomPhoto,
 }: {
   draft: GoodDraft;
+  recipients: GoodsRecipient[];
   onClose: () => void;
   onSave: (data: {
     title: string;
@@ -2937,6 +3222,7 @@ function GoodDrawer({
     notes?: string | null;
     imageDataUrl?: string | null;
     enabled?: boolean;
+    arrived?: boolean;
     comment?: string | null;
     calledPriceYuan?: number | null;
   }) => void;
@@ -2955,6 +3241,7 @@ function GoodDrawer({
   const [comment, setComment] = useState("");
   const [calledPrice, setCalledPrice] = useState("");
   const [enabled, setEnabled] = useState(true);
+  const [arrived, setArrived] = useState(false);
   const [imageDataUrl, setImageDataUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -2999,6 +3286,7 @@ function GoodDrawer({
         g.calledPriceCents != null ? String(fromCents(g.calledPriceCents)) : "",
       );
       setEnabled(g.enabled);
+      setArrived(g.arrived);
       setImageDataUrl(g.imageDataUrl);
     } else {
       setTitle("");
@@ -3012,6 +3300,7 @@ function GoodDrawer({
       setComment("");
       setCalledPrice("");
       setEnabled(true);
+      setArrived(false);
       setImageDataUrl(null);
     }
     setError(null);
@@ -3069,6 +3358,7 @@ function GoodDrawer({
             notes: withOutsideWalletMarker(notes, outsideWallet),
             imageDataUrl,
             enabled,
+            arrived,
             comment: comment.trim() || null,
             calledPriceYuan: calledNum,
           });
@@ -3129,19 +3419,23 @@ function GoodDrawer({
       </Field>
       <Field label="For whom">
         <div className="grid grid-cols-4 gap-1.5">
-          {GOODS_WHOM_OPTIONS.map((w) => (
+          {recipients
+            .filter((r) => r.active || r.id === forWhom)
+            .map((r) => (
             <button
-              key={w}
+              key={r.id}
               type="button"
-              onClick={() => setForWhom(w)}
+              onClick={() => setForWhom(r.id)}
+              title={r.active ? r.label : `${r.label} (removed in Settings)`}
               className={cn(
-                "h-10 rounded-xl px-1 text-[12px] font-semibold transition",
-                forWhom === w
+                "h-10 truncate rounded-xl px-1 text-[12px] font-semibold transition",
+                forWhom === r.id
                   ? "bg-emerald text-white shadow-[inset_0_1px_0_rgb(255_255_255/0.18)]"
                   : "border border-line/90 bg-white/90 text-muted hover:border-emerald/30 hover:bg-emerald-soft/40 hover:text-charcoal",
+                !r.active && "italic",
               )}
             >
-              {WHOM_LABEL[w]}
+              {r.label}
             </button>
           ))}
         </div>
@@ -3157,7 +3451,23 @@ function GoodDrawer({
               Self · outside wallet
             </span>
             <span className="block text-[11px] text-muted">
-              Optional — still tagged Me / Jackie / Family / Chuck, but Status stays flat
+              Optional — still tagged to the person above, but Status stays flat
+            </span>
+          </span>
+        </label>
+        <label className="mt-2 flex cursor-pointer items-start gap-2.5 rounded-xl border border-dashed border-line/90 bg-white/50 px-3 py-2.5">
+          <input
+            type="checkbox"
+            className="mt-0.5 h-4 w-4 rounded border-line accent-[var(--color-emerald)]"
+            checked={arrived}
+            onChange={(e) => setArrived(e.target.checked)}
+          />
+          <span className="min-w-0">
+            <span className="block text-[12.5px] font-semibold text-charcoal">
+              Arrived
+            </span>
+            <span className="block text-[11px] text-muted">
+              Off means it is still on the way
             </span>
           </span>
         </label>
@@ -3179,12 +3489,22 @@ function GoodDrawer({
         </label>
       </Field>
       <Field label="Product URL">
-        <input
-          className="field"
-          value={url}
-          onChange={(e) => setUrl(e.target.value)}
-          placeholder="https://…"
-        />
+        <div className="flex items-center gap-2">
+          <input
+            className="field min-w-0 flex-1"
+            value={url}
+            onChange={(e) => setUrl(e.target.value)}
+            placeholder="https://…"
+          />
+          <button
+            type="button"
+            className="pressable shrink-0 rounded-xl border border-[color-mix(in_srgb,var(--color-gold)_28%,#cfc5b4)] bg-[rgb(255_255_255_/_0.82)] px-3 py-2 text-[12px] font-semibold text-[#6b6358] hover:text-[#3a3124] disabled:opacity-35"
+            disabled={!url.trim()}
+            onClick={() => setUrl("")}
+          >
+            Clear
+          </button>
+        </div>
       </Field>
       <div className="block space-y-1.5">
         <span className="text-[11px] font-medium tracking-[0.04em] text-muted uppercase">
@@ -3215,6 +3535,7 @@ function GoodDrawer({
               aria-label="Zoom photo"
             >
               <img
+                decoding="async"
                 src={imageDataUrl}
                 alt=""
                 className="h-16 w-16 rounded-xl object-cover ring-1 ring-line transition hover:ring-emerald/40"

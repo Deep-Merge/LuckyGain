@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 import { Link } from "react-router-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import { Check, ChevronDown, Pencil, Plus, Trash2, X } from "lucide-react";
@@ -23,6 +30,15 @@ import type {
   ProjectInsights,
 } from "@/lib/db/domain";
 import { fromCents } from "@/lib/money";
+import { getDbVersion, subscribeDb } from "@/lib/db/client";
+import {
+  getPartnerMonthTable,
+  upsertPartnerMonthIncome,
+  type PartnerMonthRow,
+} from "@/lib/db/purse";
+import { DEFAULT_WHOM, listRecipients } from "@/lib/db/recipients";
+import { Dropdown } from "@/components/ui/Dropdown";
+import { LuxTabs } from "@/components/ui/LuxTabs";
 import { Money, Panel, Pill } from "@/components/ui/primitives";
 import { cn } from "@/lib/cn";
 
@@ -41,11 +57,33 @@ const TABS: Array<{ id: Tab; label: string }> = [
   { id: "fromChuck", label: "From Chuck" },
 ];
 
+const TAB_HINT: Record<Tab, string> = {
+  projects: "Where your income comes from — released milestones by project and client.",
+  freelance: "What you earned, what reached your hand, and what is yours.",
+  partners: "Monthly income and goods for one partner at a time.",
+  fromChuck: "What you give Chuck and the real income you keep.",
+};
+
+function usdWhole(cents: number): string {
+  return new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+    maximumFractionDigits: 0,
+  }).format(cents / 100);
+}
+
+const CHART_TOOLTIP = {
+  borderRadius: 12,
+  border: "1px solid #EBE4D8",
+  background: "rgba(255,252,248,0.97)",
+  boxShadow: "0 12px 28px -16px rgba(60,46,22,0.35)",
+  fontSize: 12,
+  padding: "8px 12px",
+} as const;
+
 export function InsightsPage({
   data,
   onSaveFreelanceHand,
-  onSaveJackieIncome,
-  onSaveChuckIncome,
   onAddChuckChannel,
   onUpdateChuckChannel,
   onDeleteChuckChannel,
@@ -78,27 +116,18 @@ export function InsightsPage({
   const [tab, setTab] = useState<Tab>("projects");
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-end gap-3">
-        <div className="flex rounded-xl bg-ivory-deep p-1">
-          {TABS.map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setTab(t.id)}
-              className={cn(
-                "rounded-lg px-3 py-1.5 text-[12px] font-semibold transition",
-                tab === t.id
-                  ? "bg-white text-charcoal shadow-sm"
-                  : "text-muted hover:text-charcoal",
-              )}
-            >
-              {t.label}
-            </button>
-          ))}
-        </div>
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line/70 pb-4">
+        <p className="max-w-xl text-[12.5px] text-muted">{TAB_HINT[tab]}</p>
+        <LuxTabs
+          ariaLabel="Insights view"
+          value={tab}
+          onChange={setTab}
+          options={TABS}
+        />
       </div>
 
+      <div key={tab} className="lg-tab-in">
       {tab === "projects" ? (
         <ProjectsTab projects={data.projects} />
       ) : tab === "freelance" ? (
@@ -108,10 +137,7 @@ export function InsightsPage({
         />
       ) : tab === "partners" ? (
         <PartnersTab
-          rows={data.freelanceMonths}
           usdCnyRate={data.usdCnyRate}
-          onSaveJackie={onSaveJackieIncome}
-          onSaveChuck={onSaveChuckIncome}
         />
       ) : (
         <FromChuckTab
@@ -121,6 +147,7 @@ export function InsightsPage({
           onDelete={onDeleteChuckChannel}
         />
       )}
+      </div>
     </div>
   );
 }
@@ -186,40 +213,50 @@ function ProjectsTab({ projects }: { projects: ProjectInsights }) {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-end justify-between gap-2">
-        <p className="max-w-xl text-[12.5px] text-muted">
-          Released milestone income from{" "}
-          <Link
-            to="/projects"
-            className="font-medium text-gold-dark underline-offset-2 hover:underline"
-          >
-            Projects
-          </Link>{" "}
-          ·{" "}
-          <Link
-            to="/freelance"
-            className="font-medium text-gold-dark underline-offset-2 hover:underline"
-          >
-            Freelance
-          </Link>
-        </p>
-        <div className="flex flex-wrap gap-2">
-          <Pill tone="success">
-            Released{" "}
+      <section className="lux-hero grid gap-6 p-6 md:grid-cols-[1.1fr_1.6fr] md:items-end lg:p-7">
+        <div className="min-w-0">
+          <span className="lux-eyebrow">Released net · all projects</span>
+          <div className="lux-figure mt-3 pb-1 text-[44px] tabular">
             <Money
               cents={projects.totals.releasedNetCents}
-              className="text-[11px] font-semibold"
+              className="!text-inherit !tracking-[-0.02em]"
             />
-          </Pill>
-          <Pill tone="warn">
-            Pending{" "}
-            <Money
-              cents={projects.totals.pendingNetCents}
-              className="text-[11px] font-semibold"
-            />
-          </Pill>
+          </div>
+          <p className="lux-sub mt-1.5 text-[12.5px]">
+            Gross {usdWhole(projects.totals.releasedGrossCents)} ·{" "}
+            <Link to="/projects" className="text-[#e9cf95] hover:text-[#fff3d6]">
+              Projects
+            </Link>{" "}
+            ·{" "}
+            <Link to="/freelance" className="text-[#e9cf95] hover:text-[#fff3d6]">
+              Freelance
+            </Link>
+          </p>
         </div>
-      </div>
+        <div className="grid grid-cols-3 gap-4">
+          <div className="lux-stat">
+            <div className="lux-stat__label">Pipeline</div>
+            <div className="lux-stat__value tabular">
+              {usdWhole(projects.totals.pendingNetCents)}
+            </div>
+            <div className="lux-sub mt-0.5 text-[11px]">Not released yet</div>
+          </div>
+          <div className="lux-stat">
+            <div className="lux-stat__label">Active</div>
+            <div className="lux-stat__value tabular">
+              {projects.totals.activeCount}
+            </div>
+            <div className="lux-sub mt-0.5 text-[11px]">Projects running</div>
+          </div>
+          <div className="lux-stat">
+            <div className="lux-stat__label">Finished</div>
+            <div className="lux-stat__value tabular">
+              {projects.totals.finishedCount}
+            </div>
+            <div className="lux-sub mt-0.5 text-[11px]">Fully released</div>
+          </div>
+        </div>
+      </section>
 
       {!hasProjectIncome ? (
         <Panel>
@@ -230,82 +267,78 @@ function ProjectsTab({ projects }: { projects: ProjectInsights }) {
         </Panel>
       ) : (
         <>
-          <div className="grid gap-3 sm:grid-cols-3">
-            <Panel>
-              <div className="text-[11px] uppercase tracking-[0.06em] text-muted">
-                Released net
-              </div>
-              <Money
-                cents={projects.totals.releasedNetCents}
-                tone="income"
-                className="mt-2 text-[20px] font-semibold"
-              />
-            </Panel>
-            <Panel>
-              <div className="text-[11px] uppercase tracking-[0.06em] text-muted">
-                Released gross
-              </div>
-              <Money
-                cents={projects.totals.releasedGrossCents}
-                className="mt-2 text-[20px] font-semibold"
-              />
-            </Panel>
-            <Panel>
-              <div className="text-[11px] uppercase tracking-[0.06em] text-muted">
-                Pipeline
-              </div>
-              <div className="mt-2 flex items-baseline gap-2">
-                <span className="font-display text-[20px] font-semibold tabular text-charcoal">
-                  {projects.totals.activeCount}
-                </span>
-                <span className="text-[12px] text-muted">
-                  active · {projects.totals.finishedCount} finished
-                </span>
-              </div>
-            </Panel>
-          </div>
-
           <div className="grid gap-4 xl:grid-cols-[1.4fr_1fr]">
             <Panel>
               <div className="mb-4 flex items-center justify-between gap-2">
-                <h3 className="font-display text-[15px] font-semibold text-charcoal">
-                  Monthly released income
-                </h3>
-                <Pill tone="neutral">Last 6 months</Pill>
+                <div>
+                  <h3 className="font-display text-[17px] font-semibold text-charcoal">
+                    Monthly released income
+                  </h3>
+                  <div className="mt-1.5 flex items-center gap-3 text-[11.5px] text-muted">
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="h-2 w-2 rounded-sm bg-[#E8D7B0]" /> Gross
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="h-2 w-2 rounded-sm bg-[#24705A]" /> Net
+                    </span>
+                  </div>
+                </div>
+                <Pill tone="gold">Last 12 months</Pill>
               </div>
-              <div className="h-[240px]">
+              <div className="h-[260px]">
                 <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={monthlyFreelance}>
+                  <BarChart data={monthlyFreelance} barGap={3} margin={{ left: -4 }}>
+                    <defs>
+                      <linearGradient id="insNet" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stopColor="#2E8A6C" />
+                        <stop offset="100%" stopColor="#1C5A47" />
+                      </linearGradient>
+                      <linearGradient id="insGross" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stopColor="#F0E2C2" />
+                        <stop offset="100%" stopColor="#E2CC9C" />
+                      </linearGradient>
+                    </defs>
                     <CartesianGrid
-                      stroke="#DED9CD"
-                      strokeDasharray="3 6"
+                      stroke="#EFE9DE"
+                      strokeDasharray="2 6"
                       vertical={false}
                     />
                     <XAxis
                       dataKey="label"
-                      tick={{ fill: "#6d6a60", fontSize: 11 }}
+                      tick={{ fill: "#9A968A", fontSize: 11 }}
                       axisLine={false}
                       tickLine={false}
                     />
                     <YAxis
-                      tick={{ fill: "#6d6a60", fontSize: 11 }}
+                      tick={{ fill: "#9A968A", fontSize: 11 }}
                       axisLine={false}
                       tickLine={false}
-                      width={40}
+                      width={48}
+                      tickFormatter={(v: number) =>
+                        v >= 1000 ? `$${(v / 1000).toFixed(v % 1000 ? 1 : 0)}k` : `$${v}`
+                      }
                     />
                     <Tooltip
-                      contentStyle={{
-                        borderRadius: 12,
-                        border: "1px solid #DED9CD",
-                        background: "#FCFAF5",
-                        fontSize: 12,
-                      }}
+                      cursor={{ fill: "rgba(193,154,85,0.08)" }}
+                      contentStyle={CHART_TOOLTIP}
+                      formatter={(v, name) => [
+                        typeof v === "number" ? usdWhole(v * 100) : v,
+                        name === "Released" ? "Net" : name,
+                      ]}
                     />
-                    <Bar dataKey="Gross" fill="#E8D7B0" radius={[6, 6, 0, 0]} />
                     <Bar
-                      dataKey="Released"
-                      fill="#24705A"
+                      isAnimationActive={false}
+                      dataKey="Gross"
+                      fill="url(#insGross)"
                       radius={[6, 6, 0, 0]}
+                      maxBarSize={22}
+                    />
+                    <Bar
+                      isAnimationActive={false}
+                      dataKey="Released"
+                      fill="url(#insNet)"
+                      radius={[6, 6, 0, 0]}
+                      maxBarSize={22}
                     />
                   </BarChart>
                 </ResponsiveContainer>
@@ -314,7 +347,7 @@ function ProjectsTab({ projects }: { projects: ProjectInsights }) {
 
             <Panel>
               <div className="mb-4">
-                <h3 className="font-display text-[15px] font-semibold text-charcoal">
+                <h3 className="font-display text-[17px] font-semibold text-charcoal">
                   By project type
                 </h3>
                 <p className="mt-1 text-[12.5px] text-muted">
@@ -331,12 +364,15 @@ function ProjectsTab({ projects }: { projects: ProjectInsights }) {
                     <ResponsiveContainer width="100%" height="100%">
                       <PieChart>
                         <Pie
+                          isAnimationActive={false}
                           data={typePie}
                           dataKey="value"
                           nameKey="name"
-                          innerRadius={42}
-                          outerRadius={68}
-                          paddingAngle={2}
+                          innerRadius={52}
+                          outerRadius={70}
+                          paddingAngle={2.5}
+                          cornerRadius={4}
+                          stroke="none"
                         >
                           {typePie.map((entry) => (
                             <Cell
@@ -387,7 +423,7 @@ function ProjectsTab({ projects }: { projects: ProjectInsights }) {
           <Panel>
             <div className="mb-3 flex flex-wrap items-end justify-between gap-3">
               <div>
-                <h3 className="font-display text-[15px] font-semibold text-charcoal">
+                <h3 className="font-display text-[17px] font-semibold text-charcoal">
                   Rankings
                 </h3>
                 <p className="mt-1 text-[12.5px] text-muted">
@@ -897,205 +933,210 @@ function PartnerStatCard({
   );
 }
 
-function PartnersTab({
-  rows,
-  usdCnyRate,
-  onSaveJackie,
-  onSaveChuck,
-}: {
-  rows: FreelanceIncomeMonthRow[];
-  usdCnyRate: number;
-  onSaveJackie: (input: { month: string; amountYuan: number }) => void;
-  onSaveChuck: (input: { month: string; amountYuan: number }) => void;
-}) {
+const PARTNER_PICK_KEY = "luckygain.insights.partner";
+
+function PartnersTab({ usdCnyRate }: { usdCnyRate: number }) {
+  // Re-read on every ledger change (income edits, goods, people).
+  const version = useSyncExternalStore(subscribeDb, getDbVersion, () => 0);
+  const people = useMemo(
+    () => listRecipients().filter((r) => r.active && r.id !== DEFAULT_WHOM),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [version],
+  );
+  const [person, setPerson] = useState<string>(() => {
+    try {
+      return localStorage.getItem(PARTNER_PICK_KEY) ?? "jackie";
+    } catch {
+      return "jackie";
+    }
+  });
+  const current =
+    people.find((p) => p.id === person) ?? people[0] ?? null;
+
+  useEffect(() => {
+    try {
+      if (current) localStorage.setItem(PARTNER_PICK_KEY, current.id);
+    } catch {
+      /* ignore */
+    }
+  }, [current]);
+
+  const rows = useMemo(
+    () => (current ? getPartnerMonthTable(current.id) : []),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [current?.id, version],
+  );
   const { years, year, setYear, visible } = useYearFilter(rows);
 
-  const jackieIncome = visible.reduce((s, r) => s + r.jackieIncomeCents, 0);
-  const jackieGoods = visible.reduce((s, r) => s + r.jackieGoodsCents, 0);
-  const jackieBenefit = jackieIncome - jackieGoods;
-  const chuckIncome = visible.reduce((s, r) => s + r.chuckIncomeCents, 0);
-  const chuckGoods = visible.reduce((s, r) => s + r.chuckGoodsCents, 0);
-  const chuckBenefit = chuckIncome - chuckGoods;
+  const income = visible.reduce((s, r) => s + r.incomeCents, 0);
+  const goods = visible.reduce((s, r) => s + r.goodsCents, 0);
+  const benefit = income - goods;
+  const name = current?.label ?? "—";
+
+  function save(input: { month: string; amountYuan: number }) {
+    if (!current) return;
+    upsertPartnerMonthIncome(current.id, input, current.label);
+  }
 
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h2 className="font-display text-[17px] font-semibold tracking-tight text-charcoal">
-            Jackie &amp; Chuck
+            Partners
           </h2>
           <p className="mt-1 max-w-xl text-[12.5px] text-muted">
-            Partner income (editable) vs goods spend tagged to each person.
-            Benefit is income − goods. Top boxes also show USD at{" "}
+            Pick a person: their income (editable) vs goods tagged to them.
+            Benefit is income − goods. Boxes also show USD at{" "}
             <span className="font-medium text-charcoal tabular">
               {usdCnyRate}
             </span>{" "}
             CNY/USD.
           </p>
         </div>
-        <YearSelect value={year} years={years} onChange={setYear} />
-      </div>
-
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-        <PartnerStatCard
-          title="Jackie income"
-          titleClass="text-emerald"
-          cardClass="freelance-stat--jackie-income"
-          cents={jackieIncome}
-          usdCnyRate={usdCnyRate}
-          tone="income"
-          hint={`Synced with Goods · ${year}`}
-        />
-        <PartnerStatCard
-          title="Jackie goods"
-          titleClass="text-coral"
-          cardClass="freelance-stat--jackie-goods"
-          cents={jackieGoods}
-          usdCnyRate={usdCnyRate}
-          amountClass="text-coral"
-          hint="Purchases tagged Jackie"
-        />
-        <PartnerStatCard
-          title="Jackie benefit"
-          titleClass="text-gold-dark"
-          cardClass="freelance-stat--jackie-benefit"
-          cents={jackieBenefit}
-          usdCnyRate={usdCnyRate}
-          amountClass={jackieBenefit >= 0 ? "text-emerald" : "text-coral"}
-          hint="Income − goods"
-        />
-        <PartnerStatCard
-          title="Chuck income"
-          titleClass="text-emerald"
-          cardClass="freelance-stat--chuck-income"
-          cents={chuckIncome}
-          usdCnyRate={usdCnyRate}
-          tone="income"
-          hint={`Synced with Goods · ${year}`}
-        />
-        <PartnerStatCard
-          title="Chuck goods"
-          titleClass="text-coral"
-          cardClass="freelance-stat--chuck-goods"
-          cents={chuckGoods}
-          usdCnyRate={usdCnyRate}
-          amountClass="text-coral"
-          hint="Purchases tagged Chuck"
-        />
-        <PartnerStatCard
-          title="Chuck benefit"
-          titleClass="text-gold-dark"
-          cardClass="freelance-stat--chuck-benefit"
-          cents={chuckBenefit}
-          usdCnyRate={usdCnyRate}
-          amountClass={chuckBenefit >= 0 ? "text-emerald" : "text-coral"}
-          hint="Income − goods"
-        />
-      </div>
-
-      <Panel>
-        <div className="-mx-1 overflow-x-auto">
-          <table className="freelance-settle w-full min-w-[980px] border-collapse text-left">
-            <thead>
-              <tr>
-                <th>Month</th>
-                <th>Jackie income</th>
-                <th>Jackie goods</th>
-                <th>Jackie benefit</th>
-                <th>Chuck income</th>
-                <th>Chuck goods</th>
-                <th>Chuck benefit</th>
-              </tr>
-            </thead>
-            <tbody>
-              {visible.length === 0 ? (
-                <tr>
-                  <td
-                    colSpan={7}
-                    className="px-3 py-8 text-center text-[13px] text-muted"
-                  >
-                    No months for {year}. Starts Jan 2026.
-                  </td>
-                </tr>
-              ) : (
-                visible.map((row) => (
-                  <PartnersMonthRow
-                    key={row.month}
-                    row={row}
-                    onSaveJackie={onSaveJackie}
-                    onSaveChuck={onSaveChuck}
-                  />
-                ))
-              )}
-            </tbody>
-            {visible.length > 0 ? (
-              <tfoot>
-                <tr className="freelance-settle__total">
-                  <td>
-                    <div className="text-[13px] font-semibold tracking-tight text-charcoal">
-                      Total
-                    </div>
-                    <div className="text-[11px] text-muted">
-                      {visible.length} month{visible.length === 1 ? "" : "s"} ·{" "}
-                      {year}
-                    </div>
-                  </td>
-                  <td>
-                    <Money
-                      currency="CNY"
-                      cents={jackieIncome}
-                      tone="income"
-                      className="text-[14px] font-semibold"
-                    />
-                  </td>
-                  <td>
-                    <Money
-                      currency="CNY"
-                      cents={jackieGoods}
-                      className="text-[14px] font-semibold text-coral"
-                    />
-                  </td>
-                  <td>
-                    <Money
-                      currency="CNY"
-                      cents={jackieBenefit}
-                      className={cn(
-                        "text-[14px] font-semibold",
-                        jackieBenefit >= 0 ? "text-emerald" : "text-coral",
-                      )}
-                    />
-                  </td>
-                  <td>
-                    <Money
-                      currency="CNY"
-                      cents={chuckIncome}
-                      tone="income"
-                      className="text-[14px] font-semibold"
-                    />
-                  </td>
-                  <td>
-                    <Money
-                      currency="CNY"
-                      cents={chuckGoods}
-                      className="text-[14px] font-semibold text-coral"
-                    />
-                  </td>
-                  <td>
-                    <Money
-                      currency="CNY"
-                      cents={chuckBenefit}
-                      className={cn(
-                        "text-[14px] font-semibold",
-                        chuckBenefit >= 0 ? "text-emerald" : "text-coral",
-                      )}
-                    />
-                  </td>
-                </tr>
-              </tfoot>
-            ) : null}
-          </table>
+        <div className="flex flex-wrap items-center gap-2">
+          {people.length > 0 ? (
+            <Dropdown<string>
+              label="Person"
+              ariaLabel="Choose person"
+              value={current?.id ?? ""}
+              minWidth="11rem"
+              onChange={setPerson}
+              options={people.map((p) => ({
+                value: p.id,
+                label: p.label,
+                color: p.color,
+              }))}
+            />
+          ) : null}
+          <YearSelect value={year} years={years} onChange={setYear} />
         </div>
-      </Panel>
+      </div>
+
+      {!current ? (
+        <Panel>
+          <p className="py-6 text-center text-[13px] text-muted">
+            Add people in Settings → For whom to track partner income here.
+          </p>
+        </Panel>
+      ) : (
+        <>
+          <AnimatePresence mode="wait">
+            <motion.div
+              key={current.id}
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -4 }}
+              transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+              className="grid gap-3 sm:grid-cols-3"
+            >
+              <PartnerStatCard
+                title={`${name} income`}
+                titleClass="text-emerald"
+                cardClass="freelance-stat--jackie-income"
+                cents={income}
+                usdCnyRate={usdCnyRate}
+                tone="income"
+                hint={`Synced with Goods · ${year}`}
+              />
+              <PartnerStatCard
+                title={`${name} goods`}
+                titleClass="text-coral"
+                cardClass="freelance-stat--jackie-goods"
+                cents={goods}
+                usdCnyRate={usdCnyRate}
+                amountClass="text-coral"
+                hint={`Purchases tagged ${name}`}
+              />
+              <PartnerStatCard
+                title={`${name} benefit`}
+                titleClass="text-gold-dark"
+                cardClass="freelance-stat--jackie-benefit"
+                cents={benefit}
+                usdCnyRate={usdCnyRate}
+                amountClass={benefit >= 0 ? "text-emerald" : "text-coral"}
+                hint="Income − goods"
+              />
+            </motion.div>
+          </AnimatePresence>
+
+          <Panel>
+            <div className="-mx-1 overflow-x-auto">
+              <table className="freelance-settle w-full min-w-[640px] border-collapse text-left">
+                <thead>
+                  <tr>
+                    <th>Month</th>
+                    <th>{name} income</th>
+                    <th>{name} goods</th>
+                    <th>{name} benefit</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visible.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={4}
+                        className="px-3 py-8 text-center text-[13px] text-muted"
+                      >
+                        No months for {year}. Starts Jan 2026.
+                      </td>
+                    </tr>
+                  ) : (
+                    visible.map((row) => (
+                      <PartnersMonthRow
+                        key={`${current.id}-${row.month}`}
+                        row={row}
+                        personLabel={name}
+                        onSave={save}
+                      />
+                    ))
+                  )}
+                </tbody>
+                {visible.length > 0 ? (
+                  <tfoot>
+                    <tr className="freelance-settle__total">
+                      <td>
+                        <div className="text-[13px] font-semibold tracking-tight text-charcoal">
+                          Total
+                        </div>
+                        <div className="text-[11px] text-muted">
+                          {visible.length} month
+                          {visible.length === 1 ? "" : "s"} · {year}
+                        </div>
+                      </td>
+                      <td>
+                        <Money
+                          currency="CNY"
+                          cents={income}
+                          tone="income"
+                          className="text-[14px] font-semibold"
+                        />
+                      </td>
+                      <td>
+                        <Money
+                          currency="CNY"
+                          cents={goods}
+                          className="text-[14px] font-semibold text-coral"
+                        />
+                      </td>
+                      <td>
+                        <Money
+                          currency="CNY"
+                          cents={benefit}
+                          className={cn(
+                            "text-[14px] font-semibold",
+                            benefit >= 0 ? "text-emerald" : "text-coral",
+                          )}
+                        />
+                      </td>
+                    </tr>
+                  </tfoot>
+                ) : null}
+              </table>
+            </div>
+          </Panel>
+        </>
+      )}
     </div>
   );
 }
@@ -1899,53 +1940,31 @@ function FreelanceMonthRow({
 
 function PartnersMonthRow({
   row,
-  onSaveJackie,
-  onSaveChuck,
+  personLabel,
+  onSave,
 }: {
-  row: FreelanceIncomeMonthRow;
-  onSaveJackie: (input: { month: string; amountYuan: number }) => void;
-  onSaveChuck: (input: { month: string; amountYuan: number }) => void;
+  row: PartnerMonthRow;
+  personLabel: string;
+  onSave: (input: { month: string; amountYuan: number }) => void;
 }) {
-  const [jackie, setJackie] = useState(
-    amountInputValue(row.jackieIncomeCents),
-  );
-  const [chuck, setChuck] = useState(amountInputValue(row.chuckIncomeCents));
+  const [income, setIncome] = useState(amountInputValue(row.incomeCents));
 
   useEffect(() => {
-    setJackie(amountInputValue(row.jackieIncomeCents));
-    setChuck(amountInputValue(row.chuckIncomeCents));
-  }, [row.month, row.jackieIncomeCents, row.chuckIncomeCents]);
+    setIncome(amountInputValue(row.incomeCents));
+  }, [row.month, row.incomeCents]);
 
-  const jackieNum = jackie.trim() === "" ? 0 : Number(jackie);
-  const chuckNum = chuck.trim() === "" ? 0 : Number(chuck);
-  const jackieOk = Number.isFinite(jackieNum) && jackieNum >= 0;
-  const chuckOk = Number.isFinite(chuckNum) && chuckNum >= 0;
+  const num = income.trim() === "" ? 0 : Number(income);
+  const ok = Number.isFinite(num) && num >= 0;
+  const incomeCents = ok ? Math.round(num * 100) : row.incomeCents;
+  const benefitCents = incomeCents - row.goodsCents;
 
-  const jackieIncomeCents = jackieOk
-    ? Math.round(jackieNum * 100)
-    : row.jackieIncomeCents;
-  const chuckIncomeCents = chuckOk
-    ? Math.round(chuckNum * 100)
-    : row.chuckIncomeCents;
-  const jackieBenefitCents = jackieIncomeCents - row.jackieGoodsCents;
-  const chuckBenefitCents = chuckIncomeCents - row.chuckGoodsCents;
-
-  function commitJackie() {
-    if (!jackieOk) {
-      setJackie(amountInputValue(row.jackieIncomeCents));
+  function commit() {
+    if (!ok) {
+      setIncome(amountInputValue(row.incomeCents));
       return;
     }
-    if (Math.round(jackieNum * 100) === row.jackieIncomeCents) return;
-    onSaveJackie({ month: row.month, amountYuan: jackieNum });
-  }
-
-  function commitChuck() {
-    if (!chuckOk) {
-      setChuck(amountInputValue(row.chuckIncomeCents));
-      return;
-    }
-    if (Math.round(chuckNum * 100) === row.chuckIncomeCents) return;
-    onSaveChuck({ month: row.month, amountYuan: chuckNum });
+    if (Math.round(num * 100) === row.incomeCents) return;
+    onSave({ month: row.month, amountYuan: num });
   }
 
   return (
@@ -1956,54 +1975,27 @@ function PartnersMonthRow({
       <td>
         <AmountInput
           currency="CNY"
-          value={jackie}
-          onChange={setJackie}
-          onCommit={commitJackie}
-          ariaLabel={`${row.label} Jackie income`}
+          value={income}
+          onChange={setIncome}
+          onCommit={commit}
+          ariaLabel={`${row.label} ${personLabel} income`}
         />
       </td>
       <td>
         <Money
           currency="CNY"
-          cents={row.jackieGoodsCents}
+          cents={row.goodsCents}
           className="text-[13px] font-semibold text-coral"
         />
       </td>
       <td>
         <Money
           currency="CNY"
-          cents={jackieBenefitCents}
+          cents={benefitCents}
           signed
           className={cn(
             "text-[13px] font-semibold",
-            jackieBenefitCents >= 0 ? "text-emerald" : "text-coral",
-          )}
-        />
-      </td>
-      <td>
-        <AmountInput
-          currency="CNY"
-          value={chuck}
-          onChange={setChuck}
-          onCommit={commitChuck}
-          ariaLabel={`${row.label} Chuck income`}
-        />
-      </td>
-      <td>
-        <Money
-          currency="CNY"
-          cents={row.chuckGoodsCents}
-          className="text-[13px] font-semibold text-coral"
-        />
-      </td>
-      <td>
-        <Money
-          currency="CNY"
-          cents={chuckBenefitCents}
-          signed
-          className={cn(
-            "text-[13px] font-semibold",
-            chuckBenefitCents >= 0 ? "text-emerald" : "text-coral",
+            benefitCents >= 0 ? "text-emerald" : "text-coral",
           )}
         />
       </td>

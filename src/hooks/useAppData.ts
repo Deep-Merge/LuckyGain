@@ -1,5 +1,10 @@
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
-import { useLocation } from "react-router-dom";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { addMonths, startOfMonth } from "date-fns";
 import { getDbVersion, initDatabase, subscribeDb } from "@/lib/db/client";
 import {
@@ -51,6 +56,7 @@ import {
   deletePurseCashEntry,
   getPurseBoard,
   returnGood,
+  setGoodArrived,
   setGoodEnabled,
   updateGood,
   updateGoodReturnFee,
@@ -60,6 +66,9 @@ import {
   type GoodsCategory,
   type GoodsForWhom,
 } from "@/lib/db/purse";
+
+/** Shared empty list so "no data yet" keeps a stable identity. */
+const EMPTY: never[] = [];
 
 function useDbVersion(): number {
   return useSyncExternalStore(subscribeDb, getDbVersion, () => 0);
@@ -72,7 +81,6 @@ export function useAppData() {
     startOfMonth(new Date()),
   );
   const version = useDbVersion();
-  const light = useLocation().pathname === "/settings";
 
   useEffect(() => {
     let cancelled = false;
@@ -92,34 +100,59 @@ export function useAppData() {
     };
   }, []);
 
-  const refreshKey = ready ? version : 0;
-  void refreshKey;
+  // Every query runs once per database change (or month change) — not on
+  // every render. Route changes re-render App, and re-querying here used to
+  // block the main thread right as each page started animating in. Stable
+  // object identities also let the pages' own useMemo caches survive.
+  const snapshot = useMemo(() => {
+    if (!ready) return null;
+    void version;
+    return {
+      summary: getDashboardSummary(monthAnchor),
+      accounts: listAccounts(),
+      people: listPeople(),
+      transactions: listTransactions(80),
+      monthTransactions: listTransactionsForMonth(monthAnchor),
+      expenseCategories: listCategories("expense"),
+      incomeCategories: listCategories("income"),
+      personSpend: spendingByPerson(monthAnchor),
+      cashflow: cashflowSeries(monthAnchor),
+      reviewCount: countReviewIssues(),
+      userName: getUserName(),
+      incomeSpark: dailySparkline(monthAnchor, ["income"]),
+      expenseSpark: dailySparkline(monthAnchor, ["expense", "fee"]),
+      topCategories: topExpenseCategories(monthAnchor),
+      budget: getBudgetForMonth(monthAnchor),
+      freelance: getFreelanceBoard(),
+      projects: getProjectList(),
+      insights: getInsights(monthAnchor),
+      purse: getPurseBoard(),
+      attachments: listAttachments(),
+      settings: getSettingsSnapshot(),
+    };
+  }, [ready, version, monthAnchor]);
 
-  const summary = ready ? getDashboardSummary(monthAnchor) : null;
-  const accounts = ready ? listAccounts() : [];
-  const people = ready ? listPeople() : [];
-  const transactions = ready && !light ? listTransactions(80) : [];
-  const monthTransactions =
-    ready && !light ? listTransactionsForMonth(monthAnchor) : [];
-  const expenseCategories = ready && !light ? listCategories("expense") : [];
-  const incomeCategories = ready && !light ? listCategories("income") : [];
-  const personSpend = ready && !light ? spendingByPerson(monthAnchor) : [];
-  const cashflow = ready && !light ? cashflowSeries(monthAnchor) : [];
-  const reviewCount = ready && !light ? countReviewIssues() : 0;
-  const userName = ready ? getUserName() : "Peter";
-  const incomeSpark =
-    ready && !light ? dailySparkline(monthAnchor, ["income"]) : [];
-  const expenseSpark =
-    ready && !light ? dailySparkline(monthAnchor, ["expense", "fee"]) : [];
-  const topCategories =
-    ready && !light ? topExpenseCategories(monthAnchor) : [];
-  const budget = ready && !light ? getBudgetForMonth(monthAnchor) : null;
-  const freelance = ready && !light ? getFreelanceBoard() : null;
-  const projects = ready && !light ? getProjectList() : [];
-  const insights = ready && !light ? getInsights(monthAnchor) : null;
-  const purse = ready && !light ? getPurseBoard() : null;
-  const attachments = ready && !light ? listAttachments() : [];
-  const settings = ready ? getSettingsSnapshot() : null;
+  const summary = snapshot?.summary ?? null;
+  const accounts = snapshot?.accounts ?? EMPTY;
+  const people = snapshot?.people ?? EMPTY;
+  const transactions = snapshot?.transactions ?? EMPTY;
+  const monthTransactions = snapshot?.monthTransactions ?? EMPTY;
+  const expenseCategories = snapshot?.expenseCategories ?? EMPTY;
+  const incomeCategories = snapshot?.incomeCategories ?? EMPTY;
+  const personSpend = snapshot?.personSpend ?? EMPTY;
+  const cashflow = snapshot?.cashflow ?? EMPTY;
+  const reviewCount = snapshot?.reviewCount ?? 0;
+  const userName = snapshot?.userName ?? "Peter";
+  const incomeSpark = snapshot?.incomeSpark ?? EMPTY;
+  const expenseSpark = snapshot?.expenseSpark ?? EMPTY;
+  const topCategories = snapshot?.topCategories ?? EMPTY;
+  const budget = snapshot?.budget ?? null;
+  const freelance = snapshot?.freelance ?? null;
+  const projects = snapshot?.projects ?? EMPTY;
+  const insights = snapshot?.insights ?? null;
+  const purse = snapshot?.purse ?? null;
+  const attachments = snapshot?.attachments ?? EMPTY;
+  const settings = snapshot?.settings ?? null;
 
   const addTransaction = useCallback((input: NewTransactionInput) => {
     createTransaction(input);
@@ -315,6 +348,7 @@ export function useAppData() {
       notes?: string | null;
       imageDataUrl?: string | null;
       enabled?: boolean;
+      arrived?: boolean;
       comment?: string | null;
       calledPriceYuan?: number | null;
     }) => {
@@ -335,6 +369,7 @@ export function useAppData() {
       notes?: string | null;
       imageDataUrl?: string | null;
       enabled?: boolean;
+      arrived?: boolean;
       comment?: string | null;
       calledPriceYuan?: number | null;
     }) => {
@@ -363,6 +398,10 @@ export function useAppData() {
 
   const handleSetGoodEnabled = useCallback((id: string, enabled: boolean) => {
     setGoodEnabled(id, enabled);
+  }, []);
+
+  const handleSetGoodArrived = useCallback((id: string, arrived: boolean) => {
+    setGoodArrived(id, arrived);
   }, []);
 
   return {
@@ -417,5 +456,6 @@ export function useAppData() {
     handleReturnGood,
     handleUpdateReturnFee,
     handleSetGoodEnabled,
+    handleSetGoodArrived,
   };
 }

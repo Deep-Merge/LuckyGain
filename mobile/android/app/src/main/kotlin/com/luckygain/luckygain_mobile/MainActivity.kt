@@ -60,6 +60,24 @@ class MainActivity : FlutterFragmentActivity() {
             }
         MethodChannel(messenger, FILES)
             .setMethodCallHandler { call, result ->
+                if (call.method == "openUrl") {
+                    val url = call.argument<String>("url")
+                    if (url.isNullOrBlank()) {
+                        result.error("failed", "Could not open that link.", null)
+                        return@setMethodCallHandler
+                    }
+                    try {
+                        startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(
+                                Intent.FLAG_ACTIVITY_NEW_TASK,
+                            ),
+                        )
+                        result.success(null)
+                    } catch (_: Exception) {
+                        result.error("failed", "Could not open that link.", null)
+                    }
+                    return@setMethodCallHandler
+                }
                 if (call.method != "saveDownloads") {
                     result.notImplemented()
                     return@setMethodCallHandler
@@ -94,6 +112,7 @@ class MainActivity : FlutterFragmentActivity() {
             return
         }
         if (ShotSession.hasShot()) {
+            ScreenshotService.appReturned()
             ShotSession.noteReturned()
             window.decorView.post { ShotSession.flushIfReady() }
             return

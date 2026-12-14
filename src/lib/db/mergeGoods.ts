@@ -25,6 +25,7 @@ const GOODS_FIELDS = [
   "enabled",
   "comment",
   "called_price_cents",
+  "arrived",
   "soft_deleted",
   "created_at",
   "updated_at",
@@ -102,20 +103,26 @@ export function mergeGoodsInto(
       continue;
     }
     const keepId = text(current.id) || id;
-    if (text(row.updated_at) > text(current.updated_at)) {
-      updateRow(live, "goods", goodsCols, row, keepId);
-      replacePurse(
-        live,
-        keepId,
-        incomingPurse.get(id) ?? incomingPurse.get(keepId) ?? [],
-        purseCols,
-        canCopyPurse,
-      );
-      result.updated += 1;
-      result.changes.push({ title: goodTitle(row), action: "updated" });
+    const incomingAt = text(row.updated_at);
+    const localAt = text(current.updated_at);
+    if (incomingAt <= localAt) {
+      result.unchanged += 1;
       continue;
     }
-    result.unchanged += 1;
+    if (sameGoodBody(current, row)) {
+      result.unchanged += 1;
+      continue;
+    }
+    updateRow(live, "goods", goodsCols, row, keepId);
+    replacePurse(
+      live,
+      keepId,
+      incomingPurse.get(id) ?? incomingPurse.get(keepId) ?? [],
+      purseCols,
+      canCopyPurse,
+    );
+    result.updated += 1;
+    result.changes.push({ title: goodTitle(row), action: "updated" });
   }
 
   return result;
@@ -128,7 +135,7 @@ function replacePurse(
   cols: string[],
   enabled: boolean,
 ) {
-  if (!enabled) return;
+  if (!enabled || rows.length === 0) return;
   live.run(`DELETE FROM purse_entries WHERE goods_id = ?`, [goodsId]);
   for (const row of rows) {
     let id = text(row.id);
@@ -199,6 +206,36 @@ function indexByIdentity(rows: Row[]): Map<string, Row> {
     if (key && !map.has(key)) map.set(key, row);
   }
   return map;
+}
+
+function sameGoodBody(local: Row, incoming: Row): boolean {
+  const keys = [
+    "title",
+    "price_cents",
+    "purchased_on",
+    "for_whom",
+    "category",
+    "url",
+    "notes",
+    "returned_on",
+    "enabled",
+    "comment",
+    "called_price_cents",
+    "arrived",
+    "soft_deleted",
+    "image_data_url",
+  ] as const;
+  for (const key of keys) {
+    if (norm(local[key]) !== norm(incoming[key])) return false;
+  }
+  return true;
+}
+
+function norm(value: unknown): string {
+  if (value == null) return "";
+  if (typeof value === "number") return String(value);
+  if (typeof value === "boolean") return value ? "1" : "0";
+  return String(value).trim();
 }
 
 function identityKey(row: Row): string {

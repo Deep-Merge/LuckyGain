@@ -323,16 +323,28 @@ CREATE TABLE IF NOT EXISTS goods (
   title TEXT NOT NULL,
   price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
   purchased_on TEXT NOT NULL,
-  for_whom TEXT NOT NULL CHECK (for_whom IN ('me','jackie','family','chuck','self')),
+  for_whom TEXT NOT NULL,
   category TEXT NOT NULL DEFAULT 'other',
   url TEXT,
   notes TEXT,
   image_data_url TEXT,
   returned_on TEXT,
   enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+  arrived INTEGER NOT NULL DEFAULT 1 CHECK (arrived IN (0,1)),
   comment TEXT,
   called_price_cents INTEGER CHECK (called_price_cents IS NULL OR called_price_cents >= 0),
   soft_deleted INTEGER NOT NULL DEFAULT 0 CHECK (soft_deleted IN (0,1)),
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- 'For whom' choices on goods; managed in Settings. goods.for_whom stores id.
+CREATE TABLE IF NOT EXISTS goods_recipients (
+  id TEXT PRIMARY KEY,
+  label TEXT NOT NULL,
+  color TEXT NOT NULL DEFAULT '#B8A07E',
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0,1)),
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );

@@ -1,13 +1,16 @@
 import { format, parse } from "date-fns";
 import { uid } from "../dates";
 import { exec, execOne, run, withTransaction } from "./client";
+import { listRecipients, type GoodsRecipient } from "./recipients";
 
-export const GOODS_FOR_WHOM = ["me", "jackie", "family", "chuck", "self"] as const;
-export type GoodsForWhom = (typeof GOODS_FOR_WHOM)[number];
+/**
+ * Recipient id stored in goods.for_whom. The list is user-managed
+ * (Settings → For whom); legacy 'self' means Me + outside wallet.
+ */
+export type GoodsForWhom = string;
 
-/** Whom picker (Self is a separate optional outside-wallet flag). */
-export const GOODS_WHOM_OPTIONS = ["me", "jackie", "family", "chuck"] as const;
-export type GoodsWhomOption = (typeof GOODS_WHOM_OPTIONS)[number];
+/** Whom shown in pickers/filters (never the legacy 'self'). */
+export type GoodsWhomOption = string;
 
 /** Marker stored in notes so Self can coexist with Me/Jackie/Family (no schema change). */
 export const OUTSIDE_WALLET_MARKER = "[outside-wallet]";
@@ -156,6 +159,8 @@ export interface GoodItem {
   returnedOn: string | null;
   /** When false, the good is listed but excluded from all totals. */
   enabled: boolean;
+  /** When false, the purchase is still on the way. */
+  arrived: boolean;
   comment: string | null;
   /** Display-only; never used in wallet or spend math. */
   calledPriceCents: number | null;
@@ -195,14 +200,16 @@ export interface PurseBoard {
   goodsCount: number;
   goodsSpendCents: number;
   byWhom: Array<{ whom: GoodsForWhom; spendCents: number; count: number }>;
+  /** All whom choices (active first); inactive ones still label old goods. */
+  recipients: GoodsRecipient[];
   goods: GoodItem[];
   entries: PurseEntry[];
   recent: PurseEntry[];
   months: PurseMonthCard[];
 }
 
-function isGoodsForWhom(v: string): v is GoodsForWhom {
-  return (GOODS_FOR_WHOM as readonly string[]).includes(v);
+function isGoodsForWhom(v: string | null | undefined): v is GoodsForWhom {
+  return typeof v === "string" && v.trim() !== "";
 }
 
 function isGoodsCategory(v: string): v is GoodsCategory {
@@ -210,8 +217,10 @@ function isGoodsCategory(v: string): v is GoodsCategory {
 }
 
 function assertForWhom(v: string): GoodsForWhom {
-  if (!isGoodsForWhom(v)) throw new Error("Invalid recipient");
-  return v;
+  if (!isGoodsForWhom(v) || v.trim() === "all") {
+    throw new Error("Invalid recipient");
+  }
+  return v.trim();
 }
 
 function assertCategory(v: string): GoodsCategory {
@@ -236,6 +245,7 @@ function mapGood(row: {
   image_data_url: string | null;
   returned_on?: string | null;
   enabled?: number | null;
+  arrived?: number | null;
   comment?: string | null;
   called_price_cents?: number | null;
   created_at: string;
@@ -255,6 +265,7 @@ function mapGood(row: {
     imageDataUrl: row.image_data_url,
     returnedOn: row.returned_on ?? null,
     enabled: row.enabled !== 0,
+    arrived: row.arrived !== 0,
     comment: row.comment ?? null,
     calledPriceCents:
       row.called_price_cents == null ? null : row.called_price_cents,
@@ -345,7 +356,7 @@ export function getPurseBoard(): PurseBoard {
     updated_at: string;
   }>(
     `SELECT id, title, price_cents, purchased_on, for_whom, category, url, notes,
-            image_data_url, returned_on, enabled, comment, called_price_cents,
+            image_data_url, returned_on, enabled, arrived, comment, called_price_cents,
             created_at, updated_at
      FROM goods
      WHERE soft_deleted = 0
@@ -376,15 +387,23 @@ export function getPurseBoard(): PurseBoard {
   );
   const entries = entryRows.map(mapEntry);
 
-  const byWhomMap = new Map<GoodsForWhom, { spendCents: number; count: number }>();
-  for (const w of GOODS_FOR_WHOM) {
-    byWhomMap.set(w, { spendCents: 0, count: 0 });
-  }
-  for (const g of countedGoods) {
-    const slot = byWhomMap.get(g.forWhom)!;
-    slot.spendCents += g.priceCents;
-    slot.count += 1;
-  }
+  const recipients = listRecipients();
+  const whomKeys = recipients.map((r) => r.id);
+  const tallyByWhom = (list: GoodItem[]) => {
+    const map = new Map<GoodsForWhom, { spendCents: number; count: number }>();
+    for (const w of whomKeys) map.set(w, { spendCents: 0, count: 0 });
+    for (const g of list) {
+      const key = g.forWhom === "self" ? "me" : g.forWhom;
+      let slot = map.get(key);
+      if (!slot) {
+        slot = { spendCents: 0, count: 0 };
+        map.set(key, slot);
+      }
+      slot.spendCents += g.priceCents;
+      slot.count += 1;
+    }
+    return [...map.entries()].map(([whom, v]) => ({ whom, ...v }));
+  };
 
   const monthKeys = new Set<string>();
   for (const g of goods) {
@@ -421,18 +440,6 @@ export function getPurseBoard(): PurseBoard {
         (s, g) => s + g.priceCents,
         0,
       );
-      const whomMap = new Map<
-        GoodsForWhom,
-        { spendCents: number; count: number }
-      >();
-      for (const w of GOODS_FOR_WHOM) {
-        whomMap.set(w, { spendCents: 0, count: 0 });
-      }
-      for (const g of monthSpendGoods) {
-        const slot = whomMap.get(g.forWhom)!;
-        slot.spendCents += g.priceCents;
-        slot.count += 1;
-      }
       let label = month;
       try {
         label = format(
@@ -450,11 +457,7 @@ export function getPurseBoard(): PurseBoard {
         goodsSpendCents,
         netCents: incomeCents - withdrawCents - goodsSpendCents,
         goodsCount: monthSpendGoods.length,
-        byWhom: GOODS_FOR_WHOM.map((whom) => ({
-          whom,
-          spendCents: whomMap.get(whom)!.spendCents,
-          count: whomMap.get(whom)!.count,
-        })),
+        byWhom: tallyByWhom(monthSpendGoods),
         goods: monthGoods,
         incomeEntries,
         cashEntries,
@@ -465,11 +468,8 @@ export function getPurseBoard(): PurseBoard {
     balanceCents: getPurseBalanceCents(),
     goodsCount: countedGoods.length,
     goodsSpendCents: countedGoods.reduce((s, g) => s + g.priceCents, 0),
-    byWhom: GOODS_FOR_WHOM.map((whom) => ({
-      whom,
-      spendCents: byWhomMap.get(whom)!.spendCents,
-      count: byWhomMap.get(whom)!.count,
-    })),
+    byWhom: tallyByWhom(countedGoods),
+    recipients,
     goods,
     entries,
     recent: entries.slice(0, 8),
@@ -565,6 +565,7 @@ export function addGood(input: {
   notes?: string | null;
   imageDataUrl?: string | null;
   enabled?: boolean;
+  arrived?: boolean;
   comment?: string | null;
   calledPriceYuan?: number | null;
 }): string {
@@ -585,6 +586,7 @@ export function addGood(input: {
   const notes = input.notes?.trim() || null;
   const imageDataUrl = input.imageDataUrl?.trim() || null;
   const enabled = input.enabled !== false;
+  const arrived = input.arrived === true;
   const comment = input.comment?.trim() || null;
   const calledPriceCents = optionalYuanToCents(
     input.calledPriceYuan,
@@ -595,8 +597,8 @@ export function addGood(input: {
     run(
       `INSERT INTO goods
          (id, title, price_cents, purchased_on, for_whom, category, url, notes,
-          image_data_url, enabled, comment, called_price_cents)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          image_data_url, enabled, arrived, comment, called_price_cents)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         goodsId,
         title,
@@ -608,6 +610,7 @@ export function addGood(input: {
         notes,
         imageDataUrl,
         enabled ? 1 : 0,
+        arrived ? 1 : 0,
         comment,
         calledPriceCents,
       ],
@@ -640,6 +643,7 @@ export function updateGood(input: {
   notes?: string | null;
   imageDataUrl?: string | null;
   enabled?: boolean;
+  arrived?: boolean;
   comment?: string | null;
   calledPriceYuan?: number | null;
 }): void {
@@ -675,6 +679,7 @@ export function updateGood(input: {
     "Called price",
   );
   const enabled = input.enabled !== false;
+  const arrived = input.arrived !== false;
   const imageDataUrl =
     input.imageDataUrl === undefined
       ? undefined
@@ -691,7 +696,7 @@ export function updateGood(input: {
       run(
         `UPDATE goods
          SET title = ?, price_cents = ?, purchased_on = ?, for_whom = ?,
-             category = ?, url = ?, notes = ?, enabled = ?, comment = ?,
+             category = ?, url = ?, notes = ?, enabled = ?, arrived = ?, comment = ?,
              called_price_cents = ?, updated_at = datetime('now')
          WHERE id = ?`,
         [
@@ -703,6 +708,7 @@ export function updateGood(input: {
           url,
           notes,
           enabled ? 1 : 0,
+          arrived ? 1 : 0,
           comment,
           calledPriceCents,
           input.id,
@@ -713,7 +719,7 @@ export function updateGood(input: {
         `UPDATE goods
          SET title = ?, price_cents = ?, purchased_on = ?, for_whom = ?,
              category = ?, url = ?, notes = ?, image_data_url = ?,
-             enabled = ?, comment = ?, called_price_cents = ?,
+             enabled = ?, arrived = ?, comment = ?, called_price_cents = ?,
              updated_at = datetime('now')
          WHERE id = ?`,
         [
@@ -726,6 +732,7 @@ export function updateGood(input: {
           notes,
           imageDataUrl,
           enabled ? 1 : 0,
+          arrived ? 1 : 0,
           comment,
           calledPriceCents,
           input.id,
@@ -800,6 +807,20 @@ export function updateGood(input: {
       );
     }
   });
+}
+
+export function setGoodArrived(id: string, arrived: boolean): void {
+  const existing = execOne<{ id: string }>(
+    `SELECT id FROM goods WHERE id = ? AND soft_deleted = 0`,
+    [id],
+  );
+  if (!existing) throw new Error("Good not found");
+  run(
+    `UPDATE goods
+     SET arrived = ?, updated_at = datetime('now')
+     WHERE id = ?`,
+    [arrived ? 1 : 0, id],
+  );
 }
 
 export function setGoodEnabled(id: string, enabled: boolean): void {
@@ -1025,13 +1046,26 @@ function isChuckIncomeNote(note: string | null | undefined): boolean {
   return isPartnerIncomeNote("chuck", note);
 }
 
-export type PartnerIncomeTag = "jackie" | "chuck";
+/** Recipient id (goods.for_whom) whose income is tracked on Insights → Partners. */
+export type PartnerIncomeTag = string;
+
+/** Jackie/Chuck deposits predate markers: their note is just the name. */
+const LEGACY_PARTNER_TAGS = new Set(["jackie", "chuck"]);
+const PARTNER_MARKER_RE = /\[partner:([^\]]+)\]/;
+
+export function partnerMarker(tag: string): string {
+  return `[partner:${tag}]`;
+}
 
 export function isPartnerIncomeNote(
   tag: PartnerIncomeTag,
   note: string | null | undefined,
 ): boolean {
-  const n = (note ?? "").trim().toLowerCase();
+  const raw = note ?? "";
+  const marked = raw.match(PARTNER_MARKER_RE);
+  if (marked) return marked[1] === tag;
+  if (!LEGACY_PARTNER_TAGS.has(tag)) return false;
+  const n = raw.trim().toLowerCase();
   return n === tag || n.startsWith(`${tag} `);
 }
 
@@ -1039,7 +1073,16 @@ export function isPartnerIncomeNote(
 export function isTaggedPartnerIncomeNote(
   note: string | null | undefined,
 ): boolean {
-  return isJackieIncomeNote(note) || isChuckIncomeNote(note);
+  return (
+    PARTNER_MARKER_RE.test(note ?? "") ||
+    isJackieIncomeNote(note) ||
+    isChuckIncomeNote(note)
+  );
+}
+
+/** Note text without the hidden partner marker (for display). */
+export function stripPartnerMarker(note: string | null | undefined): string {
+  return (note ?? "").replace(PARTNER_MARKER_RE, "").trim();
 }
 
 export { isJackieIncomeNote, isChuckIncomeNote };
@@ -1107,6 +1150,7 @@ export function getJackieMonthRollups(): Map<string, PartnerMonthRollup> {
 export function upsertPartnerMonthIncome(
   tag: PartnerIncomeTag,
   input: { month: string; amountYuan: number },
+  label?: string,
 ): void {
   if (!/^\d{4}-\d{2}$/.test(input.month)) {
     throw new Error("Invalid month");
@@ -1117,7 +1161,14 @@ export function upsertPartnerMonthIncome(
 
   const amountCents = Math.round(input.amountYuan * 100);
   const monthPrefix = `${input.month}%`;
-  const noteLabel = tag === "jackie" ? "Jackie" : "Chuck";
+  // Jackie/Chuck keep their plain-name notes (older data + phone app read them);
+  // everyone else gets a hidden marker so ordinary notes never match by accident.
+  const noteLabel =
+    tag === "jackie"
+      ? "Jackie"
+      : tag === "chuck"
+        ? "Chuck"
+        : `${(label ?? tag).trim() || tag}\n${partnerMarker(tag)}`;
 
   withTransaction(() => {
     const existing = exec<{ id: string; note: string | null }>(
@@ -1160,4 +1211,48 @@ export function upsertChuckMonthIncome(input: {
   amountYuan: number;
 }): void {
   upsertPartnerMonthIncome("chuck", input);
+}
+
+export interface PartnerMonthRow {
+  month: string;
+  label: string;
+  incomeCents: number;
+  goodsCents: number;
+  benefitCents: number;
+}
+
+/**
+ * One person's months for Insights → Partners: every month from Jan 2026
+ * through the anchor month, plus any month that has data. Newest first.
+ */
+export function getPartnerMonthTable(
+  tag: PartnerIncomeTag,
+  anchor = new Date(),
+): PartnerMonthRow[] {
+  const rollups = getPartnerMonthRollups(tag);
+  const endKey = format(anchor, "yyyy-MM");
+  const keys = new Set<string>();
+  for (let y = 2026; `${y}-01` <= endKey; y++) {
+    for (let m = 1; m <= 12; m++) {
+      const key = `${y}-${String(m).padStart(2, "0")}`;
+      if (key <= endKey) keys.add(key);
+    }
+  }
+  for (const k of rollups.keys()) {
+    if (k >= "2026-01" && k <= endKey) keys.add(k);
+  }
+  return [...keys]
+    .sort((a, b) => b.localeCompare(a))
+    .map((month) => {
+      const r = rollups.get(month);
+      const incomeCents = r?.incomeCents ?? 0;
+      const goodsCents = r?.goodsCents ?? 0;
+      return {
+        month,
+        label: format(parse(`${month}-01`, "yyyy-MM-dd", new Date()), "MMM yyyy"),
+        incomeCents,
+        goodsCents,
+        benefitCents: incomeCents - goodsCents,
+      };
+    });
 }

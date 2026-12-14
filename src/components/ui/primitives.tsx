@@ -14,18 +14,45 @@ export function Panel({
 export function PanelTitle({
   title,
   action,
+  icon,
 }: {
   title: string;
   action?: ReactNode;
+  /** Optional emblem shown before the title (Settings sections). */
+  icon?: ReactNode;
 }) {
   return (
     <div className="mb-4 flex items-center justify-between gap-3">
-      <h2 className="font-display text-[15px] font-semibold tracking-tight text-charcoal">
-        {title}
-      </h2>
+      <div className="flex items-center gap-3">
+        {icon ? <span className="lux-section-icon">{icon}</span> : null}
+        <h2
+          className={cn(
+            "font-display font-semibold tracking-tight text-charcoal",
+            icon ? "text-[17px]" : "text-[15px]",
+          )}
+        >
+          {title}
+        </h2>
+      </div>
       {action}
     </div>
   );
+}
+
+const MONEY_FORMATTERS = new Map<string, Intl.NumberFormat>();
+
+/** Intl.NumberFormat is costly to build; pages render hundreds of amounts. */
+function moneyFormatter(currency: "USD" | "CNY"): Intl.NumberFormat {
+  let f = MONEY_FORMATTERS.get(currency);
+  if (!f) {
+    f = new Intl.NumberFormat(currency === "CNY" ? "zh-CN" : "en-US", {
+      style: "currency",
+      currency,
+      currencyDisplay: "narrowSymbol",
+    });
+    MONEY_FORMATTERS.set(currency, f);
+  }
+  return f;
 }
 
 export function Money({
@@ -42,14 +69,7 @@ export function Money({
   className?: string;
 }) {
   const abs = Math.abs(cents);
-  const formatted = new Intl.NumberFormat(
-    currency === "CNY" ? "zh-CN" : "en-US",
-    {
-      style: "currency",
-      currency,
-      currencyDisplay: "narrowSymbol",
-    },
-  ).format(abs / 100);
+  const formatted = moneyFormatter(currency).format(abs / 100);
 
   let prefix = "";
   if (signed) {

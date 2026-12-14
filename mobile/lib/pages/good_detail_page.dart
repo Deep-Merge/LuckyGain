@@ -111,11 +111,13 @@ class GoodDetailPage extends StatefulWidget {
     required this.store,
     required this.lock,
     required this.good,
+    this.creating = false,
   });
 
   final LedgerStore store;
   final AppLock lock;
   final GoodRow good;
+  final bool creating;
 
   @override
   State<GoodDetailPage> createState() => _GoodDetailPageState();
@@ -132,6 +134,7 @@ class _GoodDetailPageState extends State<GoodDetailPage> {
   late String _category;
   late bool _outside;
   late bool _enabled;
+  late bool _arrived;
   String? _image;
   var _busy = false;
   var _shotBusy = false;
@@ -142,7 +145,9 @@ class _GoodDetailPageState extends State<GoodDetailPage> {
     super.initState();
     final good = widget.good;
     _title = TextEditingController(text: good.title);
-    _price = TextEditingController(text: _yuan(good.priceCents));
+    _price = TextEditingController(
+      text: widget.creating ? '' : _yuan(good.priceCents),
+    );
     _called = TextEditingController(
       text: good.calledPriceCents == null ? '' : _yuan(good.calledPriceCents!),
     );
@@ -157,6 +162,7 @@ class _GoodDetailPageState extends State<GoodDetailPage> {
         : 'other';
     _outside = good.outsideWallet;
     _enabled = good.enabled;
+    _arrived = widget.creating ? false : good.arrived;
     _image = good.imageDataUrl;
   }
 
@@ -241,7 +247,6 @@ class _GoodDetailPageState extends State<GoodDetailPage> {
   }
 
   Future<void> _pickPhoto(ImageSource source) async {
-    widget.lock.suppressLock = true;
     try {
       final picker = ImagePicker();
       var file = await picker.pickImage(
@@ -273,17 +278,18 @@ class _GoodDetailPageState extends State<GoodDetailPage> {
     } on PlatformException catch (error) {
       if (!mounted) return;
       setState(() => _error = _photoError(source, error.code));
-    } finally {
-      widget.lock.suppressLock = false;
     }
   }
 
   Future<void> _takeScreenshot() async {
     if (_shotBusy) return;
     _shotBusy = true;
-    widget.lock.suppressLock = true;
+    // Coming back with the screenshot should not ask for the fingerprint.
+    widget.lock.beginCapture();
     try {
       final bytes = await _screenshotChannel.invokeMethod<Uint8List>('capture');
+      // Back with the shot: from here on normal locking applies again.
+      widget.lock.endCapture();
       if (bytes == null || !mounted) return;
       await WidgetsBinding.instance.endOfFrame;
       if (!mounted) return;
@@ -298,7 +304,7 @@ class _GoodDetailPageState extends State<GoodDetailPage> {
       });
     } finally {
       _shotBusy = false;
-      widget.lock.suppressLock = false;
+      widget.lock.endCapture();
     }
   }
 
@@ -367,6 +373,11 @@ class _GoodDetailPageState extends State<GoodDetailPage> {
       text: text,
       selection: TextSelection.collapsed(offset: text.length),
     );
+    if (_error != null) setState(() => _error = null);
+  }
+
+  Future<void> _clearUrl() async {
+    _url.clear();
     if (_error != null) setState(() => _error = null);
   }
 
@@ -460,29 +471,30 @@ class _GoodDetailPageState extends State<GoodDetailPage> {
       _busy = true;
       _error = null;
     });
+    final next = GoodRow(
+      id: widget.good.id,
+      title: _title.text.trim(),
+      priceCents: price,
+      purchasedOn: _date,
+      whom: _whom,
+      category: _category,
+      url: _url.text.trim(),
+      notes: notesWithOutside(stripOutsideNotes(widget.good.notes), _outside),
+      imageDataUrl: _image,
+      returnedOn: widget.good.returnedOn,
+      enabled: _enabled,
+      arrived: _arrived,
+      comment: _comment.text.trim(),
+      calledPriceCents: called,
+    );
     try {
-      widget.store.saveGood(
-        GoodRow(
-          id: widget.good.id,
-          title: _title.text.trim(),
-          priceCents: price,
-          purchasedOn: _date,
-          whom: _whom,
-          category: _category,
-          url: _url.text.trim(),
-          notes: notesWithOutside(
-            stripOutsideNotes(widget.good.notes),
-            _outside,
-          ),
-          imageDataUrl: _image,
-          returnedOn: widget.good.returnedOn,
-          enabled: _enabled,
-          comment: _comment.text.trim(),
-          calledPriceCents: called,
-        ),
-      );
+      if (widget.creating) {
+        widget.store.addGood(next);
+      } else {
+        widget.store.saveGood(next);
+      }
       if (!mounted) return;
-      Navigator.pop(context, true);
+      Navigator.pop(context, widget.creating ? _date.substring(0, 7) : true);
     } catch (error) {
       if (!mounted) return;
       setState(() {
@@ -516,8 +528,8 @@ class _GoodDetailPageState extends State<GoodDetailPage> {
                     onPressed: () => Navigator.pop(context),
                     icon: const Icon(Icons.arrow_back, color: Lg.charcoal),
                   ),
-                  const Text(
-                    'Edit good',
+                  Text(
+                    widget.creating ? 'New good' : 'Edit good',
                     style: TextStyle(
                       fontFamily: Lg.display,
                       fontSize: 22,
@@ -622,22 +634,36 @@ class _GoodDetailPageState extends State<GoodDetailPage> {
               const SizedBox(height: 14),
               const _QuietLabel('For whom'),
               const SizedBox(height: 8),
-              Row(
-                children: [
-                  for (final whom in const ['me', 'jackie', 'family', 'chuck'])
-                    Expanded(
-                      child: Padding(
-                        padding: EdgeInsets.only(
-                          right: whom == 'chuck' ? 0 : 8,
+              LayoutBuilder(
+                builder: (context, box) {
+                  // Active whoms from the computer's list, plus this good's
+                  // current whom if it was removed there.
+                  final options = [
+                    for (final w in widget.store.whomOptions)
+                      if (w.active || w.id == _whom) w,
+                  ];
+                  if (!options.any((w) => w.id == _whom)) {
+                    options.add(WhomOption(id: _whom, label: whomLabel(_whom)));
+                  }
+                  const gap = 8.0;
+                  const perRow = 4;
+                  final width = (box.maxWidth - gap * (perRow - 1)) / perRow;
+                  return Wrap(
+                    spacing: gap,
+                    runSpacing: gap,
+                    children: [
+                      for (final w in options)
+                        SizedBox(
+                          width: width,
+                          child: _Choice(
+                            label: w.label,
+                            selected: _whom == w.id,
+                            onTap: () => setState(() => _whom = w.id),
+                          ),
                         ),
-                        child: _Choice(
-                          label: whomLabel(whom),
-                          selected: _whom == whom,
-                          onTap: () => setState(() => _whom = whom),
-                        ),
-                      ),
-                    ),
-                ],
+                    ],
+                  );
+                },
               ),
               const SizedBox(height: 12),
               _SwitchRow(
@@ -646,6 +672,32 @@ class _GoodDetailPageState extends State<GoodDetailPage> {
                     'Still tagged to the person above. Wallet status stays flat.',
                 value: _outside,
                 onChanged: (value) => setState(() => _outside = value),
+              ),
+              const SizedBox(height: 14),
+              const _QuietLabel('Arrival'),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: _StatusChoice(
+                      title: 'Arrived',
+                      caption: 'Here',
+                      selected: _arrived,
+                      live: true,
+                      onTap: () => setState(() => _arrived = true),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: _StatusChoice(
+                      title: 'Waiting',
+                      caption: 'On the way',
+                      selected: !_arrived,
+                      live: false,
+                      onTap: () => setState(() => _arrived = false),
+                    ),
+                  ),
+                ],
               ),
               const SizedBox(height: 14),
               const _QuietLabel('In the total'),
@@ -718,6 +770,14 @@ class _GoodDetailPageState extends State<GoodDetailPage> {
                       onTap: _openUrlOnComputer,
                     ),
                   ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: _UrlAction(
+                      icon: Icons.backspace_outlined,
+                      label: 'Clear',
+                      onTap: _clearUrl,
+                    ),
+                  ),
                 ],
               ),
               const SizedBox(height: 14),
@@ -727,15 +787,17 @@ class _GoodDetailPageState extends State<GoodDetailPage> {
                 hint: 'Short note',
               ),
               if (widget.good.returnedOn != null) ...[
-                const SizedBox(height: 14),
-                Text(
-                  'Returned · ${formatDotDate(widget.good.returnedOn!)}',
-                  style: const TextStyle(
-                    fontFamily: Lg.sans,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: Lg.emerald,
-                  ),
+                const SizedBox(height: 16),
+                LgRefundCard(
+                  refund:
+                      widget.store.returnRefundsFor([
+                        widget.good,
+                      ])[widget.good.id] ??
+                      ReturnRefund(
+                        refundCents: 0,
+                        feeCents: widget.good.priceCents,
+                        occurredOn: widget.good.returnedOn,
+                      ),
                 ),
               ],
               if (_error != null) ...[
@@ -750,7 +812,11 @@ class _GoodDetailPageState extends State<GoodDetailPage> {
                 ),
               ],
               const SizedBox(height: 18),
-              LgButton(label: 'Save changes', busy: _busy, onPressed: _save),
+              LgButton(
+                label: widget.creating ? 'Save good' : 'Save changes',
+                busy: _busy,
+                onPressed: _save,
+              ),
             ],
           ),
         ),
@@ -1491,26 +1557,33 @@ class _PhotoZoom extends StatelessWidget {
     final bytes = goodPhotoBytes(dataUrl);
     return Scaffold(
       backgroundColor: const Color(0xFF1C1A16),
-      body: SafeArea(
-        child: Stack(
-          children: [
-            Center(
-              child: InteractiveViewer(
-                child: bytes == null
-                    ? const SizedBox.shrink()
-                    : Image.memory(bytes, fit: BoxFit.contain),
-              ),
-            ),
-            Positioned(
-              top: 8,
-              left: 8,
+      body: Stack(
+        children: [
+          Positioned.fill(
+            child: bytes == null
+                ? const SizedBox.shrink()
+                : InteractiveViewer(
+                    minScale: 1,
+                    maxScale: 5,
+                    child: SizedBox.expand(
+                      child: Image.memory(
+                        bytes,
+                        fit: BoxFit.contain,
+                        filterQuality: FilterQuality.high,
+                      ),
+                    ),
+                  ),
+          ),
+          SafeArea(
+            child: Align(
+              alignment: Alignment.topLeft,
               child: IconButton(
                 onPressed: () => Navigator.pop(context),
                 icon: const Icon(Icons.close, color: Colors.white),
               ),
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
@@ -1802,13 +1875,13 @@ class _Field extends StatelessWidget {
     required this.label,
     required this.controller,
     this.hint,
-    this.onPaste,
+    this.url = false,
   });
 
   final String label;
   final TextEditingController controller;
   final String? hint;
-  final Future<void> Function()? onPaste;
+  final bool url;
 
   @override
   Widget build(BuildContext context) {
@@ -1819,9 +1892,7 @@ class _Field extends StatelessWidget {
         const SizedBox(height: 8),
         TextField(
           controller: controller,
-          keyboardType: onPaste != null
-              ? TextInputType.url
-              : TextInputType.text,
+          keyboardType: url ? TextInputType.url : TextInputType.text,
           style: const TextStyle(
             fontFamily: Lg.sans,
             fontSize: 15,
@@ -1837,15 +1908,6 @@ class _Field extends StatelessWidget {
               horizontal: 16,
               vertical: 14,
             ),
-            suffixIcon: onPaste == null
-                ? null
-                : Padding(
-                    padding: const EdgeInsets.only(right: 6),
-                    child: _UrlPasteButton(onTap: onPaste!),
-                  ),
-            suffixIconConstraints: onPaste == null
-                ? null
-                : const BoxConstraints(minHeight: 36, minWidth: 36),
             enabledBorder: OutlineInputBorder(
               borderRadius: BorderRadius.circular(14),
               borderSide: const BorderSide(color: Lg.line),
@@ -1861,33 +1923,45 @@ class _Field extends StatelessWidget {
   }
 }
 
-class _UrlPasteButton extends StatelessWidget {
-  const _UrlPasteButton({required this.onTap});
+class _UrlAction extends StatelessWidget {
+  const _UrlAction({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+  });
 
+  final IconData icon;
+  final String label;
   final Future<void> Function() onTap;
 
   @override
   Widget build(BuildContext context) {
     return Material(
-      color: Lg.goldSoft,
-      borderRadius: BorderRadius.circular(10),
+      color: Lg.panel,
+      borderRadius: BorderRadius.circular(16),
       child: InkWell(
         onTap: () => onTap(),
-        borderRadius: BorderRadius.circular(10),
-        child: const Padding(
-          padding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          child: Row(
+        borderRadius: BorderRadius.circular(16),
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 10),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: const Color(0x66C19A55)),
+          ),
+          child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(Icons.content_paste_rounded, size: 15, color: Color(0xFF7A5B1F)),
-              SizedBox(width: 5),
+              Icon(icon, size: 18, color: Lg.goldDark),
+              const SizedBox(height: 4),
               Text(
-                'Paste',
-                style: TextStyle(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
                   fontFamily: Lg.sans,
-                  fontSize: 12,
+                  fontSize: 11,
                   fontWeight: FontWeight.w600,
-                  color: Color(0xFF7A5B1F),
+                  color: Lg.goldDark,
                 ),
               ),
             ],

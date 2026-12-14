@@ -244,8 +244,8 @@ export function GlobalSearch({
   const [activeIndex, setActiveIndex] = useState(0);
 
   const hits = useMemo(
-    () => buildGlobalSearchHits({ query, projects, goods }),
-    [query, projects, goods],
+    () => (open ? buildGlobalSearchHits({ query, projects, goods }) : []),
+    [open, query, projects, goods],
   );
 
   useEffect(() => {

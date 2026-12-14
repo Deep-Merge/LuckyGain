@@ -24,6 +24,7 @@ import { ProjectsPage } from "@/pages/ProjectsPage";
 import { InsightsPage } from "@/pages/InsightsPage";
 import { GoodsPage } from "@/pages/GoodsPage";
 import { SettingsPage } from "@/pages/SettingsPage";
+import { cn } from "@/lib/cn";
 import { LoginPage } from "@/pages/LoginPage";
 import { wifiHost } from "@/lib/sync/wifiHost";
 
@@ -184,13 +185,15 @@ function Shell({
           style={{ zoom: `${zoom}%` } as CSSProperties}
         >
           <div
-            className={
+            key={location.pathname}
+            className={cn(
+              "page-stagger",
               isFreelance || isProjects || isGoods
                 ? isProjects
                   ? "flex min-h-0 w-full flex-1 flex-col"
                   : "w-full"
-                : "mx-auto w-full max-w-[1480px]"
-            }
+                : "mx-auto w-full max-w-[1480px]",
+            )}
           >
             <Routes>
               <Route
@@ -200,6 +203,10 @@ function Shell({
                     <DashboardPage
                       userName={data.userName}
                       purse={data.purse}
+                      freelance={data.freelance}
+                      pendingCents={
+                        data.insights?.projects.totals.pendingNetCents ?? 0
+                      }
                     />
                   ) : null
                 }
@@ -219,6 +226,7 @@ function Shell({
                       onReturnGood={data.handleReturnGood}
                       onUpdateReturnFee={data.handleUpdateReturnFee}
                       onSetGoodEnabled={data.handleSetGoodEnabled}
+                      onSetGoodArrived={data.handleSetGoodArrived}
                     />
                   ) : null
                 }

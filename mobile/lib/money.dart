@@ -7,6 +7,11 @@ String formatYuan(int cents) {
   return '${negative ? '-' : ''}¥$grouped.$frac';
 }
 
+String formatYuanSigned(int cents) {
+  if (cents > 0) return '+${formatYuan(cents)}';
+  return formatYuan(cents);
+}
+
 String formatDotDate(String iso) {
   final parts = iso.length >= 10 ? iso.substring(0, 10).split('-') : const <String>[];
   if (parts.length != 3) return iso;
@@ -17,7 +22,12 @@ String formatDotDate(String iso) {
   return '$y.$m.$d';
 }
 
+/// Labels from the synced "for whom" list (id → name). Set by LedgerStore.
+final Map<String, String> whomLabelOverrides = {};
+
 String whomLabel(String raw) {
+  final custom = whomLabelOverrides[raw];
+  if (custom != null && custom.isNotEmpty) return custom;
   switch (raw) {
     case 'me':
       return 'Me';

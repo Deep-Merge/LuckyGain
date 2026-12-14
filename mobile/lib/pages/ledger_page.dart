@@ -304,7 +304,7 @@ class _SyncCardState extends State<_SyncCard> {
       _busy = true;
       _error = null;
     });
-    await _link.begin();
+    await _link.requestSync();
     if (mounted) setState(() => _busy = false);
   }
 

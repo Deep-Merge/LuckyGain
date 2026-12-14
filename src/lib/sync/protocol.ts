@@ -9,6 +9,7 @@ export type CatalogItem = {
   purchasedOn?: string;
   priceCents?: number;
   forWhom?: string;
+  snap?: string;
 };
 
 export type SyncRecord = {
@@ -28,9 +29,24 @@ export type SyncCounts = {
   changes: SyncChange[];
 };
 
+export type SyncRecipient = {
+  id: string;
+  label: string;
+  color: string;
+  sortOrder: number;
+  active: boolean;
+};
+
 export type SyncMessage =
-  | { t: "hello"; v: number; name: string; mtu: number }
-  | { t: "catalog"; goods: CatalogItem[] }
+  | {
+      t: "hello";
+      v: number;
+      name: string;
+      mtu: number;
+      /** Optional: the computer's "for whom" list, so the phone can label and pick. */
+      recipients?: SyncRecipient[];
+    }
+  | { t: "catalog"; goods: CatalogItem[]; cash?: Array<Record<string, unknown>> }
   | { t: "need"; ids: string[] }
   | { t: "record"; good: Record<string, unknown>; purse: Array<Record<string, unknown>> }
   | { t: "batch" }
@@ -60,7 +76,59 @@ export function goodsIdentity(item: {
   ].join("\t");
 }
 
-export function idsNeeded(local: CatalogItem[], remote: CatalogItem[]): string[] {
+export function goodsSnap(item: {
+  title?: string | null;
+  purchasedOn?: string | null;
+  priceCents?: number | null;
+  forWhom?: string | null;
+  deleted?: boolean;
+  category?: string | null;
+  url?: string | null;
+  notes?: string | null;
+  returnedOn?: string | null;
+  enabled?: boolean | number | null;
+  comment?: string | null;
+  calledPriceCents?: number | null;
+  arrived?: boolean | number | null;
+  imageDataUrl?: string | null;
+}): string {
+  const enabled = item.enabled === false || item.enabled === 0 ? "0" : "1";
+  const arrived = item.arrived === false || item.arrived === 0 ? "0" : "1";
+  return [
+    (item.title ?? "").trim().toLowerCase(),
+    (item.purchasedOn ?? "").trim(),
+    String(item.priceCents ?? ""),
+    (item.forWhom ?? "").trim().toLowerCase(),
+    item.deleted ? "1" : "0",
+    (item.category ?? "").trim(),
+    (item.url ?? "").trim(),
+    (item.notes ?? "").trim(),
+    (item.returnedOn ?? "").trim(),
+    enabled,
+    (item.comment ?? "").trim(),
+    String(item.calledPriceCents ?? ""),
+    arrived,
+    photoMark(item.imageDataUrl),
+  ].join("\t");
+}
+
+/** Same 32-bit mark as the phone catalog. Keeps photo changes detectable. */
+export function photoMark(image: string | null | undefined): string {
+  const value = (image ?? "").trim();
+  if (!value) return "";
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  return hash.toString(16);
+}
+
+export function idsNeeded(
+  local: CatalogItem[],
+  remote: CatalogItem[],
+  opts: { preferRemoteLive?: boolean } = {},
+): string[] {
   const mine = new Map(local.map((item) => [item.id, item]));
   const twins = new Map<string, CatalogItem>();
   for (const item of local) {
@@ -75,6 +143,17 @@ export function idsNeeded(local: CatalogItem[], remote: CatalogItem[]): string[]
       if (!item.deleted) ids.push(item.id);
       continue;
     }
+    if (!item.deleted && current.deleted) {
+      if (opts.preferRemoteLive || item.updatedAt > current.updatedAt) {
+        ids.push(item.id);
+      }
+      continue;
+    }
+    if (item.deleted && !current.deleted) {
+      if (item.updatedAt > current.updatedAt) ids.push(item.id);
+      continue;
+    }
+    if (item.snap && current.snap && item.snap === current.snap) continue;
     if (item.updatedAt > current.updatedAt) ids.push(item.id);
   }
   return ids;
@@ -168,11 +247,13 @@ export type SyncSide = {
   receive: () => Promise<SyncMessage>;
   /** The leader speaks first. The other side waits, so the Bluetooth link stays one-way. */
   lead: boolean;
-  hello: { name: string; mtu: number };
+  hello: { name: string; mtu: number; recipients?: () => SyncRecipient[] };
   onHello?: (mtu: number) => void;
   catalog: () => CatalogItem[];
+  cash?: () => Array<Record<string, unknown>>;
   records: (ids: string[]) => SyncRecord[];
   apply: (records: SyncRecord[]) => Promise<SyncCounts>;
+  applyCash?: (entries: Array<Record<string, unknown>>) => Promise<void> | void;
   onProgress?: (progress: SyncProgress) => void;
 };
 
@@ -191,6 +272,9 @@ export async function runGoodsSync(side: SyncSide): Promise<{
       v: SYNC_VERSION,
       name: side.hello.name,
       mtu: side.hello.mtu,
+      ...(side.hello.recipients
+        ? { recipients: side.hello.recipients() }
+        : {}),
     },
     "hello",
   );
@@ -202,10 +286,12 @@ export async function runGoodsSync(side: SyncSide): Promise<{
   report(progress, "compare", "Comparing goods", "Checking both lists", 0.2);
   const catalog = await exchange(
     side,
-    { t: "catalog", goods: side.catalog() },
+    { t: "catalog", goods: side.catalog(), cash: side.cash?.() ?? [] },
     "catalog",
   );
-  const wanted = idsNeeded(side.catalog(), catalog.goods);
+  const wanted = idsNeeded(side.catalog(), catalog.goods, {
+    preferRemoteLive: side.hello.name === "phone",
+  });
   const need = await exchange(side, { t: "need", ids: wanted }, "need");
   const outgoing = side.records(need.ids);
   const incoming = lead
@@ -214,6 +300,7 @@ export async function runGoodsSync(side: SyncSide): Promise<{
 
   report(progress, "save", "Saving", "Writing the newer goods", 0.92);
   const took = await side.apply(incoming);
+  await side.applyCash?.(catalog.cash ?? []);
   const peer = await exchange(
     side,
     {
@@ -334,7 +421,9 @@ async function readRecords(
     const message = await side.receive();
     if (message.t === "batch") break;
     if (message.t === "error") throw new Error(message.message);
-    if (message.t !== "record") throw new Error("Sync got out of step");
+    if (message.t !== "record") {
+      throw new Error(`Sync got out of step (expected a good, got ${message.t})`);
+    }
     incoming.push({ good: message.good, purse: message.purse });
     const total = Math.max(expected, incoming.length);
     report(
@@ -364,6 +453,8 @@ async function expectType<T extends SyncMessage["t"]>(
 ): Promise<Extract<SyncMessage, { t: T }>> {
   const message = await side.receive();
   if (message.t === "error") throw new Error(message.message);
-  if (message.t !== type) throw new Error("Sync got out of step");
+  if (message.t !== type) {
+    throw new Error(`Sync got out of step (expected ${type}, got ${message.t})`);
+  }
   return message as Extract<SyncMessage, { t: T }>;
 }

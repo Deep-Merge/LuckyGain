@@ -29,11 +29,11 @@ export function Sidebar({
 }) {
   return (
     <aside
-      className="relative flex h-full w-[240px] shrink-0 flex-col overflow-x-hidden overflow-y-hidden text-sidebar-text"
+      className="sidebar-surface relative z-10 flex h-full w-[240px] shrink-0 flex-col overflow-x-hidden overflow-y-hidden text-sidebar-text"
       style={{
         background:
-          "linear-gradient(180deg, #fbf6ec 0%, #f5eee2 45%, #f0e7d6 100%)",
-        boxShadow: "inset -1px 0 0 rgb(193 154 85 / 0.2)",
+          "linear-gradient(180deg, #fcf8f0 0%, #f6efe3 45%, #efe5d3 100%)",
+        boxShadow: "6px 0 24px -18px rgb(120 90 40 / 0.35)",
       }}
     >
       <div

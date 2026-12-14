@@ -1006,11 +1006,11 @@ export interface ProjectInsights {
   };
 }
 
-/** Six-month released income + type / project breakdowns for Insights. */
+/** Twelve-month released income + type / project breakdowns for Insights. */
 export function getProjectInsights(anchor = new Date()): ProjectInsights {
   const projects = getProjectList();
   const monthKeys: string[] = [];
-  for (let i = 5; i >= 0; i--) {
+  for (let i = 11; i >= 0; i--) {
     monthKeys.push(
       format(new Date(anchor.getFullYear(), anchor.getMonth() - i, 1), "yyyy-MM"),
     );

@@ -4,14 +4,13 @@ import { seedDatabase } from "./seed";
 import { maybeBackfillGoodsCategories, maybeSeedPurseSheet } from "./purseSeed";
 import { idbDeleteKey, idbGetBytes, idbSetBytes } from "./idbStorage";
 import {
+  clearDuplicateTitlePhotos,
   loadGoodsMediaVault,
-  mergeMediaSnaps,
-  restoreGoodsMedia,
   saveGoodsMediaVault,
   snapshotGoodsMedia,
-  type GoodsMediaSnap,
 } from "./goodsMedia";
 import { mergeGoodsInto, type GoodsMergeResult } from "./mergeGoods";
+import { ensureRecipientsTable } from "./recipients";
 
 export type { GoodsMergeResult };
 
@@ -87,8 +86,7 @@ function persist(): void {
     .then(async () => {
       await idbSetBytes(STORAGE_KEY, snapshot);
       try {
-        const vault = await loadGoodsMediaVault();
-        await saveGoodsMediaVault(mergeMediaSnaps(vault, mediaSnap));
+        await saveGoodsMediaVault(mediaSnap);
       } catch (error) {
         console.warn("Failed to sync goods media vault", error);
       }
@@ -165,40 +163,15 @@ export async function initDatabase(): Promise<Database> {
 }
 
 async function recoverGoodsMedia(database: Database): Promise<void> {
-  const sources: GoodsMediaSnap[][] = [
-    snapshotGoodsMedia(database),
-  ];
-
+  const cleared = clearDuplicateTitlePhotos(database);
+  // The open database is the photo record. Do not paint an older backup
+  // picture back onto a good the user already cleared.
   try {
-    sources.push(await loadGoodsMediaVault());
-  } catch {
-    // vault missing / first run
-  }
-
-  if (legacySqliteBytes?.byteLength && SQL) {
-    try {
-      const temp = new SQL.Database(legacySqliteBytes);
-      try {
-        sources.push(snapshotGoodsMedia(temp));
-      } finally {
-        temp.close();
-      }
-    } catch {
-      // corrupt legacy dump
-    }
-  }
-
-  const merged = mergeMediaSnaps(...sources);
-  if (merged.length === 0) return;
-
-  try {
-    await saveGoodsMediaVault(merged);
+    await saveGoodsMediaVault(snapshotGoodsMedia(database));
   } catch {
     // ignore vault write
   }
-
-  const restored = restoreGoodsMedia(database, merged);
-  if (restored > 0) {
+  if (cleared > 0) {
     persist();
     notify();
   }
@@ -361,7 +334,7 @@ function ensureSchemaUpgrades(database: Database): void {
       title TEXT NOT NULL,
       price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
       purchased_on TEXT NOT NULL,
-      for_whom TEXT NOT NULL CHECK (for_whom IN ('me','jackie','family','chuck','self')),
+      for_whom TEXT NOT NULL,
       category TEXT NOT NULL DEFAULT 'other',
       url TEXT,
       notes TEXT,
@@ -386,57 +359,6 @@ function ensureSchemaUpgrades(database: Database): void {
   }
   database.run(`CREATE INDEX IF NOT EXISTS idx_goods_category ON goods(category)`);
 
-  // Allow for_whom 'self' / 'chuck' (rebuild CHECK when missing)
-  const goodsSql =
-    execOneLocal<{ sql: string }>(
-      database,
-      `SELECT sql FROM sqlite_master WHERE type='table' AND name='goods'`,
-    )?.sql ?? "";
-  if (goodsSql && !goodsSql.includes("'chuck'")) {
-    database.run("PRAGMA foreign_keys = OFF");
-    database.run(`
-      CREATE TABLE goods_v2 (
-        id TEXT PRIMARY KEY,
-        title TEXT NOT NULL,
-        price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
-        purchased_on TEXT NOT NULL,
-        for_whom TEXT NOT NULL CHECK (for_whom IN ('me','jackie','family','chuck','self')),
-        category TEXT NOT NULL DEFAULT 'other',
-        url TEXT,
-        notes TEXT,
-        image_data_url TEXT,
-        returned_on TEXT,
-        enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
-        comment TEXT,
-        called_price_cents INTEGER CHECK (called_price_cents IS NULL OR called_price_cents >= 0),
-        soft_deleted INTEGER NOT NULL DEFAULT 0 CHECK (soft_deleted IN (0,1)),
-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
-        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-      )
-    `);
-    database.run(`
-      INSERT INTO goods_v2 (
-        id, title, price_cents, purchased_on, for_whom, category,
-        url, notes, image_data_url, returned_on, soft_deleted, created_at, updated_at
-      )
-      SELECT
-        id, title, price_cents, purchased_on, for_whom,
-        COALESCE(category, 'other'),
-        url, notes, image_data_url, returned_on, soft_deleted, created_at, updated_at
-      FROM goods
-    `);
-    database.run(`DROP TABLE goods`);
-    database.run(`ALTER TABLE goods_v2 RENAME TO goods`);
-    database.run(
-      `CREATE INDEX IF NOT EXISTS idx_goods_category ON goods(category)`,
-    );
-    database.run(
-      `CREATE INDEX IF NOT EXISTS idx_goods_purchased ON goods(purchased_on)`,
-    );
-    database.run(`CREATE INDEX IF NOT EXISTS idx_goods_whom ON goods(for_whom)`);
-    database.run("PRAGMA foreign_keys = ON");
-  }
-
   const goodsColsAfter = tableColumns(database, "goods");
   if (!goodsColsAfter.has("enabled")) {
     database.run(
@@ -449,6 +371,15 @@ function ensureSchemaUpgrades(database: Database): void {
   if (!goodsColsAfter.has("called_price_cents")) {
     database.run(`ALTER TABLE goods ADD COLUMN called_price_cents INTEGER`);
   }
+  if (!goodsColsAfter.has("arrived")) {
+    database.run(
+      `ALTER TABLE goods ADD COLUMN arrived INTEGER NOT NULL DEFAULT 1`,
+    );
+  }
+
+  // Whom is now a user-managed list (goods_recipients): drop the fixed CHECK.
+  dropGoodsWhomCheck(database);
+  ensureRecipientsTable(database);
 
   // Revive soft-deleted returns that still have an active return-fee entry
   database.run(`
@@ -665,6 +596,102 @@ function migrateReturnedGoodsLedger(database: Database): boolean {
   return changed;
 }
 
+/** Same column order as schema.sql; every existing column is copied. */
+const GOODS_TABLE_DDL = `
+  CREATE TABLE goods_v3 (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
+    purchased_on TEXT NOT NULL,
+    for_whom TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'other',
+    url TEXT,
+    notes TEXT,
+    image_data_url TEXT,
+    returned_on TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+    arrived INTEGER NOT NULL DEFAULT 1 CHECK (arrived IN (0,1)),
+    comment TEXT,
+    called_price_cents INTEGER CHECK (called_price_cents IS NULL OR called_price_cents >= 0),
+    soft_deleted INTEGER NOT NULL DEFAULT 0 CHECK (soft_deleted IN (0,1)),
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )
+`;
+
+export const PRE_WHOM_BACKUP_KEY = "luckygain.backup.before-whom-list";
+
+/**
+ * Rebuild `goods` without the fixed for_whom CHECK. Copies every column the
+ * old table has (nothing is dropped), verifies the row count, and rolls back
+ * on any mismatch. A copy of the database is kept in IndexedDB first.
+ */
+export function dropGoodsWhomCheck(database: Database): boolean {
+  const goodsSql =
+    execOneLocal<{ sql: string }>(
+      database,
+      `SELECT sql FROM sqlite_master WHERE type='table' AND name='goods'`,
+    )?.sql ?? "";
+  if (!goodsSql || !/for_whom[^,]*CHECK/i.test(goodsSql)) return false;
+
+  try {
+    const before = new Uint8Array(database.export());
+    void idbSetBytes(PRE_WHOM_BACKUP_KEY, before).catch(() => undefined);
+  } catch {
+    // backup is best-effort; the rebuild itself is transactional
+  }
+
+  const oldCols = tableColumns(database, "goods");
+  database.run("PRAGMA foreign_keys = OFF");
+  database.run("BEGIN");
+  try {
+    database.run("DROP TABLE IF EXISTS goods_v3");
+    database.run(GOODS_TABLE_DDL);
+    const newCols = tableColumns(database, "goods_v3");
+    const missing = [...oldCols].filter((c) => !newCols.has(c));
+    for (const col of missing) {
+      // Unknown extra column: keep it rather than lose data.
+      database.run(`ALTER TABLE goods_v3 ADD COLUMN "${col}"`);
+    }
+    const cols = [...oldCols].map((c) => `"${c}"`).join(", ");
+    database.run(`INSERT INTO goods_v3 (${cols}) SELECT ${cols} FROM goods`);
+    const countOld =
+      execOneLocal<{ n: number }>(database, `SELECT COUNT(*) AS n FROM goods`)
+        ?.n ?? 0;
+    const countNew =
+      execOneLocal<{ n: number }>(
+        database,
+        `SELECT COUNT(*) AS n FROM goods_v3`,
+      )?.n ?? -1;
+    if (countOld !== countNew) {
+      throw new Error(
+        `Goods rebuild copied ${countNew} of ${countOld} rows — aborted`,
+      );
+    }
+    database.run("DROP TABLE goods");
+    database.run("ALTER TABLE goods_v3 RENAME TO goods");
+    database.run(
+      `CREATE INDEX IF NOT EXISTS idx_goods_category ON goods(category)`,
+    );
+    database.run(
+      `CREATE INDEX IF NOT EXISTS idx_goods_purchased ON goods(purchased_on)`,
+    );
+    database.run(`CREATE INDEX IF NOT EXISTS idx_goods_whom ON goods(for_whom)`);
+    database.run("COMMIT");
+  } catch (error) {
+    try {
+      database.run("ROLLBACK");
+    } catch {
+      // ignore
+    }
+    database.run("PRAGMA foreign_keys = ON");
+    console.error("Could not rebuild goods table", error);
+    return false;
+  }
+  database.run("PRAGMA foreign_keys = ON");
+  return true;
+}
+
 function tableColumns(database: Database, table: string): Set<string> {
   const cols = new Set<string>();
   const stmt = database.prepare(`PRAGMA table_info(${table})`);
@@ -684,8 +711,8 @@ export function resetDatabase(): void {
   initPromise = null;
 }
 
-/** Download the current in-memory SQLite as a .sqlite file (browser Downloads). */
-export function downloadDatabaseBackup(): string {
+/** Save the current SQLite backup. On the desktop app, ask where to put it. */
+export async function downloadDatabaseBackup(): Promise<string | null> {
   const database = getDb();
   const bytes = database.export();
   const stamp = new Date()
@@ -693,6 +720,10 @@ export function downloadDatabaseBackup(): string {
     .replace(/[:.]/g, "-")
     .slice(0, 19);
   const filename = `luckygain-backup-${stamp}.sqlite`;
+  const desktop = window.luckygain?.saveBackup;
+  if (desktop) {
+    return desktop(bytes, filename);
+  }
   const blob = new Blob([bytes as BlobPart], {
     type: "application/x-sqlite3",
   });
@@ -806,6 +837,7 @@ const SYNC_GOODS_FIELDS = [
   "enabled",
   "comment",
   "called_price_cents",
+  "arrived",
   "soft_deleted",
   "created_at",
   "updated_at",
@@ -822,6 +854,58 @@ const SYNC_PURSE_FIELDS = [
   "created_at",
   "updated_at",
 ] as const;
+
+/** Copy unlinked wallet-in / withdraw rows. Newer updated_at wins. */
+export function applySyncedCash(entries: Array<Record<string, unknown>>): void {
+  if (!entries.length) return;
+  withTransaction(() => {
+    const database = getDb();
+    for (const row of entries) {
+      const goodsId = row.goods_id;
+      if (goodsId != null && String(goodsId).trim() !== "") continue;
+      const id = String(row.id ?? "").trim();
+      if (!id) continue;
+      const existing = execOne<{ updated_at: string | null }>(
+        "SELECT updated_at FROM purse_entries WHERE id = ?",
+        [id],
+      );
+      const incomingAt = String(row.updated_at ?? "");
+      if (!existing) {
+        const kind = String(row.kind ?? "");
+        const occurred = String(row.occurred_on ?? "");
+        const amount = Number(row.amount_cents ?? 0);
+        const note = String(row.note ?? "");
+        const twin = execOne<{ id: string }>(
+          `SELECT id FROM purse_entries
+           WHERE IFNULL(goods_id, '') = ''
+             AND kind = ?
+             AND amount_cents = ?
+             AND occurred_on = ?
+             AND IFNULL(note, '') = ?
+             AND IFNULL(soft_deleted, 0) = 0
+           LIMIT 1`,
+          [kind, amount, occurred, note],
+        );
+        if (twin) continue;
+        insertSyncRow(database, "purse_entries", SYNC_PURSE_FIELDS, {
+          ...row,
+          id,
+          goods_id: null,
+        });
+        continue;
+      }
+      if (incomingAt <= String(existing.updated_at ?? "")) continue;
+      const names = SYNC_PURSE_FIELDS.filter(
+        (name) => name !== "id" && row[name] !== undefined,
+      );
+      if (!names.length) continue;
+      database.run(
+        `UPDATE purse_entries SET ${names.map((name) => `${name} = ?`).join(", ")} WHERE id = ?`,
+        [...names.map((name) => sqlValue(name === "goods_id" ? null : row[name])), id],
+      );
+    }
+  });
+}
 
 /** Apply goods received over sync. Projects and unlinked wallet lines stay. */
 export async function applySyncedGoods(
@@ -848,6 +932,7 @@ export async function applySyncedGoods(
       enabled INTEGER,
       comment TEXT,
       called_price_cents INTEGER,
+      arrived INTEGER,
       soft_deleted INTEGER,
       created_at TEXT,
       updated_at TEXT

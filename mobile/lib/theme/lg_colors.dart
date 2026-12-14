@@ -12,6 +12,8 @@ abstract final class Lg {
   static const goldSoft = Color(0xFFF0E4C8);
   static const emerald = Color(0xFF3CB884);
   static const emeraldSoft = Color(0xFFE5F6EE);
+  static const azure = Color(0xFF4F87D4);
+  static const azureSoft = Color(0xFFEAF2FC);
   static const coral = Color(0xFFE38874);
   static const coralSoft = Color(0xFFF8E9E4);
   static const line = Color(0xFFEBE4D8);

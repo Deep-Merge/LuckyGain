@@ -1,8 +1,10 @@
 import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 export const WIFI_SYNC_PORT = 38471;
@@ -36,26 +38,96 @@ export function lanAddresses() {
   return addresses.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
 }
 
-const codeFile = path.join(
-  path.dirname(fileURLToPath(import.meta.url)),
-  "wifi-sync-code.txt",
-);
+export function vpnActive() {
+  const vpn = /vpn|astrill|tun|tap|wireguard|openvpn|nordlynx/i;
+  for (const [name, entries] of Object.entries(os.networkInterfaces())) {
+    if (!vpn.test(name)) continue;
+    for (const entry of entries ?? []) {
+      if (entry.internal) continue;
+      if (entry.family === "IPv4" || entry.family === 4) return true;
+    }
+  }
+  return false;
+}
+
+function codeFilePath() {
+  if (process.versions.electron) {
+    const { app } = createRequire(import.meta.url)("electron");
+    return path.join(app.getPath("userData"), "wifi-sync-code.txt");
+  }
+  return path.join(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "wifi-sync-code.txt",
+  );
+}
 
 function rememberedCode() {
   try {
-    const saved = fs.readFileSync(codeFile, "utf8").replace(/\D/g, "");
+    const saved = fs.readFileSync(codeFilePath(), "utf8").replace(/\D/g, "");
     if (saved.length === 4) return saved;
   } catch {
     // First run on this computer.
   }
   const next = String(crypto.randomInt(1000, 10000));
-  fs.mkdirSync(path.dirname(codeFile), { recursive: true });
-  fs.writeFileSync(codeFile, `${next}\n`);
+  const file = codeFilePath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${next}\n`);
   return next;
+}
+
+function allowSyncThroughFirewall() {
+  const exe = process.execPath;
+  try {
+    execFileSync(
+      "netsh",
+      ["advfirewall", "firewall", "delete", "rule", "name=LuckyGain Wi-Fi sync"],
+      { stdio: "ignore" },
+    );
+  } catch {
+    // The rule is not there yet.
+  }
+  try {
+    execFileSync(
+      "netsh",
+      [
+        "advfirewall",
+        "firewall",
+        "add",
+        "rule",
+        "name=LuckyGain Wi-Fi sync",
+        "dir=in",
+        "action=allow",
+        "protocol=TCP",
+        `localport=${WIFI_SYNC_PORT}`,
+        "profile=any",
+        `program=${exe}`,
+      ],
+      { stdio: "ignore" },
+    );
+  } catch (error) {
+    console.error("Could not allow Wi-Fi sync through the firewall", error);
+  }
+  const script = `
+    $name = 'LuckyGain-WifiSync'
+    $rule = Get-NetFirewallHyperVRule -Name $name -ErrorAction SilentlyContinue
+    if (-not $rule) {
+      New-NetFirewallHyperVRule -Name $name -DisplayName 'LuckyGain Wi-Fi sync' -Direction Inbound -Action Allow -Protocol TCP -LocalPorts ${WIFI_SYNC_PORT} -Enabled True | Out-Null
+    }
+  `;
+  try {
+    execFileSync(
+      "powershell.exe",
+      ["-NoProfile", "-Command", script],
+      { stdio: "ignore" },
+    );
+  } catch (error) {
+    console.error("Could not allow Wi-Fi sync through the Hyper-V firewall", error);
+  }
 }
 
 export function startWifiRelay() {
   if (server) return { port: WIFI_SYNC_PORT, code, close };
+  allowSyncThroughFirewall();
   code = rememberedCode();
   server = http.createServer((req, res) => {
     if (!isLoopback(req.socket.remoteAddress)) {
@@ -76,6 +148,7 @@ export function startWifiRelay() {
           port: WIFI_SYNC_PORT,
           ips: lanAddresses(),
           code,
+          vpn: vpnActive(),
         }),
       );
       return;

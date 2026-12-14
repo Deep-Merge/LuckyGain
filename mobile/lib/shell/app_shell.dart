@@ -27,6 +27,7 @@ class _LedgerShellState extends State<LedgerShell> {
   var _busy = false;
   String? _notice;
   String? _error;
+  final _monthHeader = ValueNotifier<MonthHeaderAction?>(null);
 
   LedgerStore get store => widget.store;
 
@@ -39,6 +40,7 @@ class _LedgerShellState extends State<LedgerShell> {
   @override
   void dispose() {
     store.removeListener(_onStore);
+    _monthHeader.dispose();
     super.dispose();
   }
 
@@ -133,7 +135,7 @@ class _LedgerShellState extends State<LedgerShell> {
     final snapshot = store.snapshot;
     final pages = [
       HomePage(snapshot: snapshot, onOpenLedger: () => _go(2)),
-      GoodsPage(store: store, lock: widget.lock),
+      GoodsPage(store: store, lock: widget.lock, header: _monthHeader),
       LedgerPage(
         store: store,
         lock: widget.lock,
@@ -184,31 +186,49 @@ class _LedgerShellState extends State<LedgerShell> {
                       ),
                     ),
                     const SizedBox(width: 12),
-                    const Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'LuckyGain',
-                          style: TextStyle(
-                            fontFamily: Lg.display,
-                            fontSize: 20,
-                            fontWeight: FontWeight.w600,
-                            letterSpacing: -0.3,
-                            color: Lg.charcoal,
+                    const Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'LuckyGain',
+                            style: TextStyle(
+                              fontFamily: Lg.display,
+                              fontSize: 20,
+                              fontWeight: FontWeight.w600,
+                              letterSpacing: -0.3,
+                              color: Lg.charcoal,
+                            ),
                           ),
-                        ),
-                        SizedBox(height: 1),
-                        Text(
-                          'LOCAL LEDGER',
-                          style: TextStyle(
-                            fontFamily: Lg.sans,
-                            fontSize: 9.5,
-                            fontWeight: FontWeight.w600,
-                            letterSpacing: 1.6,
-                            color: Lg.gold,
+                          SizedBox(height: 1),
+                          Text(
+                            'LOCAL LEDGER',
+                            style: TextStyle(
+                              fontFamily: Lg.sans,
+                              fontSize: 9.5,
+                              fontWeight: FontWeight.w600,
+                              letterSpacing: 1.6,
+                              color: Lg.gold,
+                            ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
+                    ),
+                    ValueListenableBuilder<MonthHeaderAction?>(
+                      valueListenable: _monthHeader,
+                      builder: (context, action, _) {
+                        if (index != 1 || action == null) {
+                          return const SizedBox.shrink();
+                        }
+                        return Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            _AddKey(onPressed: action.onAdd),
+                            const SizedBox(width: 8),
+                            _MonthKey(action: action),
+                          ],
+                        );
+                      },
                     ),
                   ],
                 ),
@@ -226,6 +246,99 @@ class _LedgerShellState extends State<LedgerShell> {
         ),
       ),
       bottomNavigationBar: _NavBar(visual: visual, onSelect: _go),
+    );
+  }
+}
+
+class _AddKey extends StatelessWidget {
+  const _AddKey({required this.onPressed});
+
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Lg.charcoal,
+      shape: const CircleBorder(),
+      elevation: 0,
+      child: InkWell(
+        onTap: onPressed,
+        customBorder: const CircleBorder(),
+        child: const SizedBox(
+          width: 36,
+          height: 36,
+          child: Icon(Icons.add, color: Lg.ivory, size: 20),
+        ),
+      ),
+    );
+  }
+}
+
+class _MonthKey extends StatelessWidget {
+  const _MonthKey({required this.action});
+
+  final MonthHeaderAction action;
+
+  @override
+  Widget build(BuildContext context) {
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(999),
+        boxShadow: [
+          BoxShadow(
+            color: Lg.gold.withValues(alpha: 0.22),
+            blurRadius: 14,
+            offset: const Offset(0, 5),
+          ),
+        ],
+      ),
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(999),
+        child: InkWell(
+          onTap: action.onPressed,
+          borderRadius: BorderRadius.circular(999),
+          child: Ink(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: const Color(0xFFD7BC7A)),
+              gradient: const LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [Color(0xFFFFFCF7), Color(0xFFF3E6C8)],
+              ),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 7, 8, 7),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    action.month,
+                    style: const TextStyle(
+                      fontFamily: Lg.sans,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                      color: Lg.charcoal,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    action.year,
+                    style: const TextStyle(
+                      fontFamily: Lg.sans,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: Lg.goldDark,
+                    ),
+                  ),
+                  const Icon(Icons.expand_more, size: 16, color: Lg.goldDark),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

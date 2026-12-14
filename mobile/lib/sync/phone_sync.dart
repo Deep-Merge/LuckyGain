@@ -201,11 +201,21 @@ Future<SyncOutcome> runPhoneSync({
   if (hello['v'] != syncVersion) {
     throw const FormatException('The computer is using a different sync version');
   }
+  // The computer owns the "for whom" list; keep the phone's copy in step.
+  final recipients = hello['recipients'];
+  if (recipients is List && recipients.isNotEmpty) {
+    try {
+      store.saveWhomOptions(recipients);
+    } catch (_) {
+      // Labels fall back to defaults; goods sync still goes ahead.
+    }
+  }
 
   _report(onProgress, 'compare', 'Comparing goods', 'Checking both lists', 0.2);
   final catalog = await _exchange(link, lead, {
     't': 'catalog',
     'goods': syncCatalog(db),
+    'cash': syncCash(db),
   }, 'catalog');
   final remote = [
     for (final item in (catalog['goods'] as List? ?? const []))
@@ -226,6 +236,12 @@ Future<SyncOutcome> runPhoneSync({
 
   _report(onProgress, 'save', 'Saving', 'Writing the newer goods', 0.92);
   final took = applyIncomingGoods(db, incoming);
+  if (catalog['cash'] is List) {
+    applyIncomingCash(db, [
+      for (final row in catalog['cash'] as List)
+        Map<String, dynamic>.from(row as Map),
+    ], replace: true);
+  }
   store.refresh();
   final applied = await _exchange(link, lead, {
     't': 'applied',
@@ -389,6 +405,15 @@ List<String> _idsNeeded(
       if (item['deleted'] != true) ids.add(id);
       continue;
     }
+    final remoteDeleted = item['deleted'] == true;
+    final localDeleted = current['deleted'] == true;
+    if (!remoteDeleted && localDeleted) {
+      ids.add(id);
+      continue;
+    }
+    final remoteSnap = '${item['snap'] ?? ''}';
+    final localSnap = '${current['snap'] ?? ''}';
+    if (remoteSnap.isNotEmpty && remoteSnap == localSnap) continue;
     if ('${item['updatedAt']}'.compareTo('${current['updatedAt']}') > 0) {
       ids.add(id);
     }

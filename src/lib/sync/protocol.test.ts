@@ -62,6 +62,39 @@ describe("goods sync protocol", () => {
     expect(idsNeeded(local, remote)).toEqual([]);
   });
 
+  it("does not ask for a good that is the same except the timestamp", () => {
+    const local: CatalogItem[] = [
+      {
+        id: "swimsuit",
+        updatedAt: "2026-10-01 00:00:00",
+        deleted: false,
+        snap: "same-body",
+      },
+    ];
+    const remote: CatalogItem[] = [
+      {
+        id: "swimsuit",
+        updatedAt: "2026-10-31 12:00:00",
+        deleted: false,
+        snap: "same-body",
+      },
+    ];
+    expect(idsNeeded(local, remote)).toEqual([]);
+  });
+
+  it("lets the phone pull a live computer good over its own delete", () => {
+    const local: CatalogItem[] = [
+      { id: "coat", updatedAt: "2026-10-31 12:00:00", deleted: true },
+    ];
+    const remote: CatalogItem[] = [
+      { id: "coat", updatedAt: "2026-10-01 00:00:00", deleted: false },
+    ];
+    expect(idsNeeded(local, remote)).toEqual([]);
+    expect(idsNeeded(local, remote, { preferRemoteLive: true })).toEqual([
+      "coat",
+    ]);
+  });
+
   it("exchanges the newer good in each direction", async () => {
     const link = couple();
     const coat = record("coat", "2026-10-30 04:00:00");

@@ -6,6 +6,11 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqlite3/sqlite3.dart';
 
+import '../money.dart';
+import 'recipients.dart';
+
+export 'recipients.dart' show WhomOption;
+
 class GoodRow {
   const GoodRow({
     this.id = '',
@@ -19,6 +24,7 @@ class GoodRow {
     this.imageDataUrl,
     this.returnedOn,
     this.enabled = true,
+    this.arrived = true,
     this.comment,
     this.calledPriceCents,
   });
@@ -34,6 +40,7 @@ class GoodRow {
   final String? imageDataUrl;
   final String? returnedOn;
   final bool enabled;
+  final bool arrived;
   final String? comment;
   final int? calledPriceCents;
 
@@ -67,6 +74,73 @@ class ClientRollup {
   final int projectCount;
 }
 
+class ReturnRefund {
+  const ReturnRefund({
+    required this.refundCents,
+    required this.feeCents,
+    this.occurredOn,
+  });
+
+  final int refundCents;
+  final int feeCents;
+  final String? occurredOn;
+}
+
+class WalletIncome {
+  const WalletIncome({
+    required this.id,
+    required this.title,
+    required this.amountCents,
+    required this.occurredOn,
+    this.note = '',
+    this.createdAt = '',
+    this.editable = true,
+  });
+
+  final String id;
+  final String title;
+  final int amountCents;
+  final String occurredOn;
+  final String note;
+  final String createdAt;
+  final bool editable;
+}
+
+class WalletStep {
+  const WalletStep({required this.beforeCents, required this.afterCents});
+
+  final int beforeCents;
+  final int afterCents;
+}
+
+class LineWallet {
+  const LineWallet({
+    required this.beforeCents,
+    required this.afterCents,
+    this.beforeReturnCents,
+    this.afterReturnCents,
+  });
+
+  final int beforeCents;
+  final int afterCents;
+  final int? beforeReturnCents;
+  final int? afterReturnCents;
+}
+
+class MonthLineWallets {
+  const MonthLineWallets({
+    this.goods = const {},
+    this.income = const {},
+    this.openingCents = 0,
+    this.closingCents = 0,
+  });
+
+  final Map<String, LineWallet> goods;
+  final Map<String, WalletStep> income;
+  final int openingCents;
+  final int closingCents;
+}
+
 class LedgerSnapshot {
   const LedgerSnapshot({
     required this.ready,
@@ -74,6 +148,7 @@ class LedgerSnapshot {
     this.goodsCount = 0,
     this.projectCount = 0,
     this.releasedNetCents = 0,
+    this.walletCents = 0,
     this.goods = const [],
     this.projects = const [],
     this.clients = const [],
@@ -84,6 +159,7 @@ class LedgerSnapshot {
   final int goodsCount;
   final int projectCount;
   final int releasedNetCents;
+  final int walletCents;
   final List<GoodRow> goods;
   final List<ProjectRow> projects;
   final List<ClientRollup> clients;
@@ -95,6 +171,9 @@ class LedgerStore {
   Database? _db;
   String? _path;
   LedgerSnapshot snapshot = const LedgerSnapshot(ready: false);
+
+  /// "For whom" choices (active first). Synced from the computer.
+  List<WhomOption> whomOptions = defaultWhomOptions;
   String? notice;
   String? error;
   final _listeners = <void Function()>[];
@@ -120,6 +199,7 @@ class LedgerStore {
     final fresh = !file.existsSync() || file.lengthSync() == 0;
     _db = sqlite3.open(_path!);
     _db!.execute('PRAGMA foreign_keys = ON;');
+    _ensureArrived(_db!);
     if (fresh ||
         !_hasTable('accounts') ||
         !_hasTable('milestones') ||
@@ -127,7 +207,31 @@ class LedgerStore {
       final schema = await rootBundle.loadString('assets/db/schema.sql');
       _execScript(_db!, schema);
     }
+    _ensureWhomList(_db!);
     refresh();
+  }
+
+  void _ensureWhomList(Database db) {
+    dropGoodsWhomCheck(db);
+    ensureRecipientsTable(db);
+  }
+
+  void _loadWhomOptions(Database db) {
+    try {
+      whomOptions = loadWhomOptions(db);
+    } catch (_) {
+      whomOptions = defaultWhomOptions;
+    }
+    whomLabelOverrides
+      ..clear()
+      ..addAll({for (final r in whomOptions) r.id: r.label});
+  }
+
+  /// Called by sync with the computer's list.
+  void saveWhomOptions(List<dynamic> incoming) {
+    final db = _require();
+    saveSyncedRecipients(db, incoming);
+    _loadWhomOptions(db);
   }
 
   Future<void> restore(Uint8List bytes) async {
@@ -166,6 +270,8 @@ class LedgerStore {
     await live.writeAsBytes(bytes, flush: true);
     _db = sqlite3.open(_path!);
     _db!.execute('PRAGMA foreign_keys = ON;');
+    _ensureArrived(_db!);
+    _ensureWhomList(_db!);
     refresh();
     notice = 'Ledger restored on this phone.';
     error = null;
@@ -188,15 +294,26 @@ class LedgerStore {
     return out;
   }
 
+  void _ensureArrived(Database db) {
+    if (!_table(db, 'goods') || _hasColumn(db, 'goods', 'arrived')) return;
+    db.execute(
+      'ALTER TABLE goods ADD COLUMN arrived INTEGER NOT NULL DEFAULT 1',
+    );
+  }
+
   void refresh() {
     final db = _require();
     try {
+      _ensureArrived(db);
+      _repairWalletCopies(db);
+      _loadWhomOptions(db);
       snapshot = LedgerSnapshot(
         ready: true,
         greetingName: _greeting(db),
         goodsCount: _count(db, 'goods', softDelete: true),
         projectCount: _count(db, 'projects', archived: true),
         releasedNetCents: _releasedNet(db),
+        walletCents: _walletBalance(db),
         goods: _goods(db),
         projects: _projects(db),
         clients: _clients(db),
@@ -283,9 +400,15 @@ class LedgerStore {
         ? 'WHERE soft_deleted = 0 AND '
         : 'WHERE ';
     final rows = db.select('''
-      SELECT substr(purchased_on, 1, 7) AS month, COUNT(*) AS c
-      FROM goods
-      $where length(purchased_on) >= 7
+      SELECT month, COUNT(*) AS c FROM (
+        SELECT id, substr(purchased_on, 1, 7) AS month
+        FROM goods
+        $where length(purchased_on) >= 7
+        UNION
+        SELECT id, substr(returned_on, 1, 7) AS month
+        FROM goods
+        $where returned_on IS NOT NULL AND length(returned_on) >= 7
+      )
       GROUP BY month
       ''');
     return {
@@ -304,14 +427,509 @@ class LedgerStore {
     final rows = db.select(
       '''
       SELECT id, title, price_cents, purchased_on, for_whom, category, url, notes,
-             image_data_url, returned_on, enabled, comment, called_price_cents
+             image_data_url, returned_on, enabled, arrived, comment, called_price_cents
       FROM goods
-      WHERE purchased_on LIKE ? $deleted
-      ORDER BY purchased_on DESC, created_at DESC
+      WHERE (purchased_on LIKE ? OR returned_on LIKE ?) $deleted
+      ORDER BY COALESCE(returned_on, purchased_on) DESC, created_at DESC
+      ''',
+      ['$monthKey%', '$monthKey%'],
+    );
+    return rows.map(_mapGood).toList();
+  }
+
+  bool dropGhosts() {
+    final db = _require();
+    return _repairWalletCopies(db);
+  }
+
+  /// Keep the real Aug 9 import. Drop only the Oct 31 same-second sync copies.
+  bool _repairWalletCopies(Database db) {
+    if (!_table(db, 'goods') || !_hasColumn(db, 'goods', 'created_at')) {
+      return false;
+    }
+    const ghostStamp = '2026-10-31 01:24:15';
+    const importStamp = '2026-08-09 02:51:24';
+    final canSoft = _hasColumn(db, 'goods', 'soft_deleted');
+    final restore = canSoft
+        ? db.select(
+            '''
+            SELECT COUNT(*) AS c FROM goods
+            WHERE created_at = ? AND soft_deleted = 1
+              AND updated_at >= datetime('now', '-6 hours')
+            ''',
+            [importStamp],
+          )
+        : db.select('SELECT 0 AS c');
+    final ghosts = db.select(
+      '''
+      SELECT COUNT(*) AS c FROM goods
+      WHERE created_at = ? ${canSoft ? 'AND soft_deleted = 0' : ''}
+      ''',
+      [ghostStamp],
+    );
+    final needRestore = _int(restore.first['c']) > 0;
+    final needDrop = _int(ghosts.first['c']) > 0;
+    if (!needRestore && !needDrop) return false;
+    db.execute('BEGIN');
+    try {
+      if (needRestore && canSoft) {
+        db.execute(
+          '''
+          UPDATE goods
+          SET soft_deleted = 0
+          WHERE created_at = ? AND soft_deleted = 1
+            AND updated_at >= datetime('now', '-6 hours')
+          ''',
+          [importStamp],
+        );
+        if (_table(db, 'purse_entries') &&
+            _hasColumn(db, 'purse_entries', 'soft_deleted')) {
+          db.execute(
+            '''
+            UPDATE purse_entries
+            SET soft_deleted = 0
+            WHERE soft_deleted = 1
+              AND updated_at >= datetime('now', '-6 hours')
+              AND goods_id IN (SELECT id FROM goods WHERE created_at = ?)
+            ''',
+            [importStamp],
+          );
+        }
+      }
+      if (needDrop) {
+        if (canSoft) {
+          db.execute(
+            '''
+            UPDATE goods
+            SET soft_deleted = 1
+            WHERE created_at = ? AND soft_deleted = 0
+            ''',
+            [ghostStamp],
+          );
+        } else {
+          db.execute('DELETE FROM goods WHERE created_at = ?', [ghostStamp]);
+        }
+        if (_table(db, 'purse_entries')) {
+          if (_hasColumn(db, 'purse_entries', 'soft_deleted')) {
+            db.execute(
+              '''
+              UPDATE purse_entries
+              SET soft_deleted = 1
+              WHERE goods_id IN (SELECT id FROM goods WHERE created_at = ?)
+              ''',
+              [ghostStamp],
+            );
+          } else {
+            db.execute(
+              '''
+              DELETE FROM purse_entries
+              WHERE goods_id IN (SELECT id FROM goods WHERE created_at = ?)
+              ''',
+              [ghostStamp],
+            );
+          }
+        }
+      }
+      db.execute('COMMIT');
+      return true;
+    } catch (_) {
+      db.execute('ROLLBACK');
+      return false;
+    }
+  }
+
+  int walletBalanceCents() => _walletBalance(_require());
+
+  List<WalletIncome> walletIncomeInMonth(String monthKey) {
+    final db = _require();
+    if (!_table(db, 'purse_entries') || monthKey.length != 7) return const [];
+    final deleted = _hasColumn(db, 'purse_entries', 'soft_deleted')
+        ? 'AND soft_deleted = 0'
+        : '';
+    final rows = db.select(
+      '''
+      SELECT id, amount_cents, occurred_on, note, created_at
+      FROM purse_entries
+      WHERE kind = 'deposit'
+        AND IFNULL(goods_id, '') = ''
+        AND occurred_on LIKE ?
+        $deleted
+      ORDER BY occurred_on DESC, created_at DESC
       ''',
       ['$monthKey%'],
     );
-    return rows.map(_mapGood).toList();
+    return [
+      for (final row in rows)
+        if (!_partnerNote(row['note'] as String?))
+          WalletIncome(
+            id: (row['id'] as String?) ?? '',
+            title: _incomeTitle(row['note'] as String?),
+            note: _incomeNote(row['note'] as String?),
+            amountCents: _int(row['amount_cents']),
+            occurredOn: (row['occurred_on'] as String?) ?? '',
+            createdAt: (row['created_at'] as String?) ?? '',
+            editable: !_markedCash(row['note'] as String?),
+          ),
+    ];
+  }
+
+  Map<String, int> walletIncomeMonthCounts() {
+    final db = _require();
+    if (!_table(db, 'purse_entries')) return const {};
+    final deleted = _hasColumn(db, 'purse_entries', 'soft_deleted')
+        ? 'AND soft_deleted = 0'
+        : '';
+    final rows = db.select('''
+      SELECT substr(occurred_on, 1, 7) AS month, note
+      FROM purse_entries
+      WHERE kind = 'deposit'
+        AND IFNULL(goods_id, '') = ''
+        AND length(occurred_on) >= 7
+        $deleted
+      ''');
+    final counts = <String, int>{};
+    for (final row in rows) {
+      if (_partnerNote(row['note'] as String?)) continue;
+      final month = row['month'] as String?;
+      if (month == null || month.length != 7) continue;
+      counts[month] = (counts[month] ?? 0) + 1;
+    }
+    return counts;
+  }
+
+  MonthLineWallets walletLinesForMonth(String monthKey) {
+    if (monthKey.length != 7) return const MonthLineWallets();
+    final db = _require();
+    final goodGone = _hasColumn(db, 'goods', 'soft_deleted')
+        ? 'AND soft_deleted = 0'
+        : '';
+    final purseGone = _hasColumn(db, 'purse_entries', 'soft_deleted')
+        ? 'AND soft_deleted = 0'
+        : '';
+    final goods = _table(db, 'goods')
+        ? db.select('''
+            SELECT id, price_cents, purchased_on, returned_on, for_whom, notes,
+                   enabled, created_at, updated_at
+            FROM goods
+            WHERE 1 = 1 $goodGone
+            ''')
+        : const <Row>[];
+    final deposits = _table(db, 'purse_entries')
+        ? db.select('''
+            SELECT id, amount_cents, occurred_on, note, goods_id, created_at
+            FROM purse_entries
+            WHERE kind = 'deposit' $purseGone
+            ''')
+        : const <Row>[];
+    final fees = _table(db, 'purse_entries')
+        ? db.select('''
+            SELECT id, amount_cents, occurred_on, goods_id, created_at
+            FROM purse_entries
+            WHERE kind = 'withdraw'
+              AND IFNULL(note, '') LIKE '%[return-fee]%'
+              $purseGone
+            ''')
+        : const <Row>[];
+
+    final disabled = {
+      for (final row in goods)
+        if (_int(row['enabled']) == 0) '${row['id']}',
+    };
+    bool counts(String? goodsId) =>
+        goodsId == null || goodsId.isEmpty || !disabled.contains(goodsId);
+
+    var opening = 0;
+    for (final row in deposits) {
+      final on = '${row['occurred_on'] ?? ''}';
+      if (on.length < 7 || on.substring(0, 7).compareTo(monthKey) >= 0) {
+        continue;
+      }
+      if (_partnerNote(row['note'] as String?)) continue;
+      if (!counts(row['goods_id'] as String?)) continue;
+      opening += _int(row['amount_cents']);
+    }
+    for (final row in goods) {
+      final on = '${row['purchased_on'] ?? ''}';
+      if (on.length < 7 || on.substring(0, 7).compareTo(monthKey) >= 0) {
+        continue;
+      }
+      if (_int(row['enabled']) == 0) continue;
+      if (_outside(row['for_whom'] as String?, row['notes'] as String?)) {
+        continue;
+      }
+      opening -= _int(row['price_cents']);
+    }
+    for (final row in fees) {
+      final on = '${row['occurred_on'] ?? ''}';
+      if (on.length < 7 || on.substring(0, 7).compareTo(monthKey) >= 0) {
+        continue;
+      }
+      if (!counts(row['goods_id'] as String?)) continue;
+      opening -= _int(row['amount_cents']);
+    }
+
+    final refundByGood = <String, int>{};
+    for (final row in deposits) {
+      final note = row['note'] as String? ?? '';
+      final id = row['goods_id'] as String?;
+      if (id == null || id.isEmpty || !note.contains('[return-refund]')) {
+        continue;
+      }
+      refundByGood[id] = _int(row['amount_cents']);
+    }
+    final feeByGood = <String, int>{};
+    for (final row in fees) {
+      final id = row['goods_id'] as String?;
+      if (id == null || id.isEmpty) continue;
+      feeByGood[id] = _int(row['amount_cents']);
+    }
+
+    final events = <({String key, String kind, String id, int delta})>[];
+    for (final row in deposits) {
+      final on = '${row['occurred_on'] ?? ''}';
+      if (!on.startsWith(monthKey)) continue;
+      if (_partnerNote(row['note'] as String?)) continue;
+      if ((row['note'] as String? ?? '').contains('[return-refund]')) continue;
+      if (!counts(row['goods_id'] as String?)) continue;
+      if ((row['goods_id'] as String?)?.isNotEmpty == true) continue;
+      events.add((
+        key: '$on T${row['created_at']}\twallet\t${row['id']}',
+        kind: 'income',
+        id: '${row['id']}',
+        delta: _int(row['amount_cents']),
+      ));
+    }
+    for (final row in goods) {
+      final id = '${row['id']}';
+      final purchased = '${row['purchased_on'] ?? ''}';
+      final returned = row['returned_on'] as String?;
+      final enabled = _int(row['enabled']) != 0;
+      final wallet = !_outside(
+        row['for_whom'] as String?,
+        row['notes'] as String?,
+      );
+      if (purchased.startsWith(monthKey)) {
+        events.add((
+          key: '$purchased T${row['created_at']}\tgood\t$id',
+          kind: 'good',
+          id: id,
+          delta: enabled && wallet ? -_int(row['price_cents']) : 0,
+        ));
+      }
+      if (returned != null && returned.startsWith(monthKey)) {
+        final refund =
+            refundByGood[id] ??
+            (_int(row['price_cents']) - (feeByGood[id] ?? 0));
+        events.add((
+          key: '$returned T${row['updated_at']}\treturn\t$id',
+          kind: 'return',
+          id: id,
+          delta: enabled ? (refund < 0 ? 0 : refund) : 0,
+        ));
+      }
+    }
+    for (final row in fees) {
+      final on = '${row['occurred_on'] ?? ''}';
+      if (!on.startsWith(monthKey)) continue;
+      if (!counts(row['goods_id'] as String?)) continue;
+      final gid = row['goods_id'] as String?;
+      if (gid != null &&
+          gid.isNotEmpty &&
+          goods.any(
+            (g) =>
+                '${g['id']}' == gid &&
+                (g['returned_on'] as String?)?.startsWith(monthKey) == true,
+          )) {
+        continue;
+      }
+      events.add((
+        key: '$on T${row['created_at']}\tfeereturn\t${row['id']}',
+        kind: 'fee',
+        id: '${row['id']}',
+        delta: -_int(row['amount_cents']),
+      ));
+    }
+    events.sort((a, b) => a.key.compareTo(b.key));
+
+    var running = opening;
+    final goodStatus = <String, LineWallet>{};
+    final incomeStatus = <String, WalletStep>{};
+    for (final event in events) {
+      final before = running;
+      running += event.delta;
+      if (event.kind == 'income') {
+        incomeStatus[event.id] = WalletStep(
+          beforeCents: before,
+          afterCents: running,
+        );
+      } else if (event.kind == 'good') {
+        final prev = goodStatus[event.id];
+        goodStatus[event.id] = LineWallet(
+          beforeCents: before,
+          afterCents: running,
+          beforeReturnCents: prev?.beforeReturnCents,
+          afterReturnCents: prev?.afterReturnCents,
+        );
+      } else if (event.kind == 'return') {
+        final prev = goodStatus[event.id];
+        goodStatus[event.id] = LineWallet(
+          beforeCents: prev?.beforeCents ?? before,
+          afterCents: prev?.afterCents ?? running,
+          beforeReturnCents: before,
+          afterReturnCents: running,
+        );
+      }
+    }
+    return MonthLineWallets(
+      goods: goodStatus,
+      income: incomeStatus,
+      openingCents: opening,
+      closingCents: running,
+    );
+  }
+
+  Map<String, ReturnRefund> returnRefundsFor(Iterable<GoodRow> goods) {
+    final db = _require();
+    if (!_table(db, 'purse_entries')) return const {};
+    final wanted = {
+      for (final good in goods)
+        if (good.id.isNotEmpty && good.returnedOn != null) good.id: good,
+    };
+    if (wanted.isEmpty) return const {};
+    final marks = db.select('''
+      SELECT goods_id, kind, amount_cents, occurred_on, note
+      FROM purse_entries
+      WHERE ${_hasColumn(db, 'purse_entries', 'soft_deleted') ? 'soft_deleted = 0 AND ' : ''}
+            goods_id IS NOT NULL
+            AND (
+              (kind = 'deposit' AND IFNULL(note, '') LIKE '%[return-refund]%')
+              OR (kind = 'withdraw' AND IFNULL(note, '') LIKE '%[return-fee]%')
+            )
+      ''');
+    final refundByGood = <String, ({int cents, String? on})>{};
+    final feeByGood = <String, int>{};
+    for (final row in marks) {
+      final id = (row['goods_id'] as String?) ?? '';
+      if (!wanted.containsKey(id)) continue;
+      final cents = _int(row['amount_cents']);
+      final on = row['occurred_on'] as String?;
+      if (row['kind'] == 'deposit') {
+        refundByGood[id] = (cents: cents, on: on);
+      } else {
+        feeByGood[id] = cents;
+      }
+    }
+    final out = <String, ReturnRefund>{};
+    for (final entry in wanted.entries) {
+      final good = entry.value;
+      final refund = refundByGood[good.id];
+      var refundCents =
+          refund?.cents ?? (good.priceCents - (feeByGood[good.id] ?? 0));
+      if (refundCents < 0) refundCents = 0;
+      if (refundCents > good.priceCents) refundCents = good.priceCents;
+      var feeCents = good.priceCents - refundCents;
+      if (feeCents < 0) feeCents = 0;
+      out[good.id] = ReturnRefund(
+        refundCents: refundCents,
+        feeCents: feeCents,
+        occurredOn: refund?.on ?? good.returnedOn,
+      );
+    }
+    return out;
+  }
+
+  int _walletBalance(Database db) {
+    if (!_table(db, 'purse_entries') && !_table(db, 'goods')) return 0;
+    final purseGone = _hasColumn(db, 'purse_entries', 'soft_deleted')
+        ? 'AND e.soft_deleted = 0'
+        : '';
+    final goodGone = _hasColumn(db, 'goods', 'soft_deleted')
+        ? 'AND g.soft_deleted = 0'
+        : '';
+    final enabled = _hasColumn(db, 'goods', 'enabled')
+        ? 'AND IFNULL(g.enabled, 1) = 1'
+        : '';
+    var deposits = 0;
+    if (_table(db, 'purse_entries')) {
+      final rows = db.select('''
+        SELECT e.amount_cents AS cents, e.note AS note, e.goods_id AS goods_id,
+               g.enabled AS enabled
+        FROM purse_entries e
+        LEFT JOIN goods g ON g.id = e.goods_id
+        WHERE e.kind = 'deposit' $purseGone
+        ''');
+      for (final row in rows) {
+        if (_partnerNote(row['note'] as String?)) continue;
+        if (row['goods_id'] != null &&
+            row['enabled'] != null &&
+            _int(row['enabled']) == 0) {
+          continue;
+        }
+        deposits += _int(row['cents']);
+      }
+    }
+    var goods = 0;
+    if (_table(db, 'goods')) {
+      final rows = db.select('''
+        SELECT price_cents, for_whom, notes
+        FROM goods g
+        WHERE 1 = 1 $goodGone $enabled
+        ''');
+      for (final row in rows) {
+        if (_outside(row['for_whom'] as String?, row['notes'] as String?)) {
+          continue;
+        }
+        goods += _int(row['price_cents']);
+      }
+    }
+    var fees = 0;
+    if (_table(db, 'purse_entries')) {
+      final rows = db.select('''
+        SELECT e.amount_cents AS cents, e.goods_id AS goods_id, g.enabled AS enabled
+        FROM purse_entries e
+        LEFT JOIN goods g ON g.id = e.goods_id
+        WHERE e.kind = 'withdraw'
+          AND IFNULL(e.note, '') LIKE '%[return-fee]%'
+          $purseGone
+        ''');
+      for (final row in rows) {
+        if (row['goods_id'] != null &&
+            row['enabled'] != null &&
+            _int(row['enabled']) == 0) {
+          continue;
+        }
+        fees += _int(row['cents']);
+      }
+    }
+    return deposits - goods - fees;
+  }
+
+  bool _partnerNote(String? note) {
+    final text = (note ?? '').trim().toLowerCase();
+    // Partners added on the computer carry a hidden "[partner:id]" marker.
+    if (text.contains('[partner:')) return true;
+    return text == 'jackie' ||
+        text == 'chuck' ||
+        text.startsWith('jackie ') ||
+        text.startsWith('chuck ');
+  }
+
+  String _incomeTitle(String? note) {
+    final text = _incomeNote(note);
+    if (text.isEmpty) return 'Wallet in';
+    return text.split('\n').first.trim();
+  }
+
+  String _incomeNote(String? note) {
+    return (note ?? '')
+        .replaceAll('[return-refund]', '')
+        .replaceAll('[return-fee]', '')
+        .trim();
+  }
+
+  bool _markedCash(String? note) {
+    final text = note ?? '';
+    return text.contains('[return-refund]') || text.contains('[return-fee]');
   }
 
   void saveGood(GoodRow next) {
@@ -371,6 +989,10 @@ class LedgerStore {
     if (_hasColumn(db, 'goods', 'enabled')) {
       sets.add('enabled = ?');
       args.add(next.enabled ? 1 : 0);
+    }
+    if (_hasColumn(db, 'goods', 'arrived')) {
+      sets.add('arrived = ?');
+      args.add(next.arrived ? 1 : 0);
     }
     if (_hasColumn(db, 'goods', 'comment')) {
       sets.add('comment = ?');
@@ -491,6 +1113,7 @@ class LedgerStore {
       imageDataUrl: row['image_data_url'] as String?,
       returnedOn: row['returned_on'] as String?,
       enabled: row['enabled'] == null || _int(row['enabled']) != 0,
+      arrived: row['arrived'] == null || _int(row['arrived']) != 0,
       comment: row['comment'] as String?,
       calledPriceCents: called == null ? null : _int(called),
     );
@@ -510,6 +1133,247 @@ class LedgerStore {
     final stamp = DateTime.now().microsecondsSinceEpoch.toRadixString(36);
     final salt = Random().nextInt(1 << 20).toRadixString(36);
     return 'pse_$stamp$salt';
+  }
+
+  String _goodId() {
+    final stamp = DateTime.now().microsecondsSinceEpoch.toRadixString(36);
+    final salt = Random().nextInt(1 << 20).toRadixString(36);
+    return 'god_$stamp$salt';
+  }
+
+  String addGood(GoodRow next) {
+    final db = _require();
+    final title = next.title.trim();
+    if (title.isEmpty) throw const FormatException('Title is required');
+    if (next.priceCents < 0) {
+      throw const FormatException('Price must be zero or positive');
+    }
+    final date = next.purchasedOn.length >= 10
+        ? next.purchasedOn.substring(0, 10)
+        : '';
+    if (!RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(date)) {
+      throw const FormatException('Invalid purchase date');
+    }
+    final person = next.whom == 'self' ? 'me' : next.whom.trim();
+    if (person.isEmpty) {
+      throw const FormatException('Choose who this is for');
+    }
+    final id = _goodId();
+    final cols = <String>[
+      'id',
+      'title',
+      'price_cents',
+      'purchased_on',
+      'for_whom',
+      'category',
+      'url',
+      'notes',
+    ];
+    final args = <Object?>[
+      id,
+      title,
+      next.priceCents,
+      date,
+      person,
+      next.category,
+      _blank(next.url),
+      _blank(next.notes),
+    ];
+    if (_hasColumn(db, 'goods', 'image_data_url')) {
+      cols.add('image_data_url');
+      args.add(_blank(next.imageDataUrl));
+    }
+    if (_hasColumn(db, 'goods', 'enabled')) {
+      cols.add('enabled');
+      args.add(next.enabled ? 1 : 0);
+    }
+    if (_hasColumn(db, 'goods', 'arrived')) {
+      cols.add('arrived');
+      args.add(next.arrived ? 1 : 0);
+    }
+    if (_hasColumn(db, 'goods', 'comment')) {
+      cols.add('comment');
+      args.add(_blank(next.comment));
+    }
+    if (_hasColumn(db, 'goods', 'called_price_cents')) {
+      cols.add('called_price_cents');
+      args.add(next.calledPriceCents);
+    }
+    final marks = List.filled(cols.length, '?').join(', ');
+    db.execute('BEGIN');
+    try {
+      db.execute(
+        'INSERT INTO goods (${cols.join(', ')}) VALUES ($marks)',
+        args,
+      );
+      if (!next.outsideWallet &&
+          next.priceCents > 0 &&
+          _table(db, 'purse_entries')) {
+        db.execute(
+          '''
+          INSERT INTO purse_entries
+            (id, kind, amount_cents, occurred_on, note, goods_id)
+          VALUES (?, 'goods_debit', ?, ?, ?, ?)
+          ''',
+          [_entryId(), next.priceCents, date, title, id],
+        );
+      }
+      db.execute('COMMIT');
+    } catch (error) {
+      db.execute('ROLLBACK');
+      rethrow;
+    }
+    refresh();
+    return id;
+  }
+
+  String addWalletIncome({
+    required int amountCents,
+    required String occurredOn,
+    String? title,
+  }) {
+    final db = _require();
+    final name = (title ?? '').trim();
+    if (amountCents <= 0) {
+      throw const FormatException('Amount must be positive');
+    }
+    if (name.isNotEmpty && _partnerNote(name)) {
+      throw const FormatException(
+        'Jackie and Chuck income stays on the computer.',
+      );
+    }
+    final date = occurredOn.length >= 10 ? occurredOn.substring(0, 10) : '';
+    if (!RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(date)) {
+      throw const FormatException('Invalid date');
+    }
+    if (!_table(db, 'purse_entries')) {
+      throw const FormatException('This ledger has no wallet.');
+    }
+    final id = _entryId();
+    db.execute(
+      '''
+      INSERT INTO purse_entries (id, kind, amount_cents, occurred_on, note)
+      VALUES (?, 'deposit', ?, ?, ?)
+      ''',
+      [id, amountCents, date, name.isEmpty ? null : name],
+    );
+    refresh();
+    return id;
+  }
+
+  void updateWalletIncome({
+    required String id,
+    required int amountCents,
+    required String occurredOn,
+    String? title,
+  }) {
+    final db = _require();
+    final name = (title ?? '').trim();
+    if (amountCents <= 0) {
+      throw const FormatException('Amount must be positive');
+    }
+    if (name.isNotEmpty && _partnerNote(name)) {
+      throw const FormatException(
+        'Jackie and Chuck income stays on the computer.',
+      );
+    }
+    final date = occurredOn.length >= 10 ? occurredOn.substring(0, 10) : '';
+    if (!RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(date)) {
+      throw const FormatException('Invalid date');
+    }
+    final deleted = _hasColumn(db, 'purse_entries', 'soft_deleted')
+        ? 'AND soft_deleted = 0'
+        : '';
+    final rows = db.select(
+      '''
+      SELECT kind, goods_id, note
+      FROM purse_entries
+      WHERE id = ? $deleted
+      ''',
+      [id],
+    );
+    if (rows.isEmpty) throw const FormatException('Income not found');
+    final row = rows.first;
+    final goodsId = '${row['goods_id'] ?? ''}'.trim();
+    if (row['kind'] != 'deposit' || goodsId.isNotEmpty) {
+      throw const FormatException('Only wallet income can be edited here.');
+    }
+    if (_markedCash(row['note'] as String?)) {
+      throw const FormatException('This entry belongs to a return.');
+    }
+    db.execute(
+      '''
+      UPDATE purse_entries
+      SET amount_cents = ?,
+          occurred_on = ?,
+          note = ?,
+          updated_at = datetime('now')
+      WHERE id = ? $deleted
+      ''',
+      [amountCents, date, name.isEmpty ? null : name, id],
+    );
+    refresh();
+  }
+
+  void setGoodArrived(String id, bool arrived) {
+    final db = _require();
+    if (!_hasColumn(db, 'goods', 'arrived')) _ensureArrived(db);
+    final deleted = _hasColumn(db, 'goods', 'soft_deleted')
+        ? 'AND soft_deleted = 0'
+        : '';
+    db.execute(
+      '''
+      UPDATE goods
+      SET arrived = ?, updated_at = datetime('now')
+      WHERE id = ? $deleted
+      ''',
+      [arrived ? 1 : 0, id],
+    );
+    refresh();
+  }
+
+  void deleteGoods(Iterable<String> ids) {
+    final db = _require();
+    final list = ids.map((id) => id.trim()).where((id) => id.isNotEmpty).toSet();
+    if (list.isEmpty) return;
+    final soft = _hasColumn(db, 'goods', 'soft_deleted');
+    final purse = _table(db, 'purse_entries');
+    final purseSoft = purse && _hasColumn(db, 'purse_entries', 'soft_deleted');
+    db.execute('BEGIN');
+    try {
+      for (final id in list) {
+        if (soft) {
+          db.execute(
+            '''
+            UPDATE goods
+            SET soft_deleted = 1, updated_at = datetime('now')
+            WHERE id = ? AND soft_deleted = 0
+            ''',
+            [id],
+          );
+        } else {
+          db.execute('DELETE FROM goods WHERE id = ?', [id]);
+        }
+        if (!purse) continue;
+        if (purseSoft) {
+          db.execute(
+            '''
+            UPDATE purse_entries
+            SET soft_deleted = 1, updated_at = datetime('now')
+            WHERE goods_id = ? AND soft_deleted = 0
+            ''',
+            [id],
+          );
+        } else {
+          db.execute('DELETE FROM purse_entries WHERE goods_id = ?', [id]);
+        }
+      }
+      db.execute('COMMIT');
+    } catch (error) {
+      db.execute('ROLLBACK');
+      rethrow;
+    }
+    refresh();
   }
 
   List<GoodRow> _goods(Database db) {

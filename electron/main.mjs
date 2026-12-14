@@ -1,12 +1,25 @@
 import path from "node:path";
-import { existsSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
 import { startWifiRelay } from "./wifiRelay.mjs";
+
+const execFileAsync = promisify(execFile);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEV_URL = "http://127.0.0.1:5173";
 const useDevServer = process.argv.includes("--dev");
+
+// The installed app loads from disk. Chromium otherwise blocks that page
+// from calling the Wi-Fi sync service on this computer.
+app.commandLine.appendSwitch(
+  "disable-features",
+  "BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights",
+);
 
 function resolveAppIcon() {
   const candidates = [
@@ -35,6 +48,7 @@ function createWindow() {
       nodeIntegration: false,
       contextIsolation: true,
       sandbox: true,
+      preload: path.join(__dirname, "preload.cjs"),
     },
   });
 
@@ -62,8 +76,70 @@ function createWindow() {
   }
 }
 
+let helloScriptPath = "";
+
+async function windowsHello(action) {
+  if (!helloScriptPath) {
+    helloScriptPath = path.join(tmpdir(), "luckygain-windows-hello.ps1");
+    const source = readFileSync(path.join(__dirname, "windowsHello.ps1"), "utf8");
+    await writeFile(helloScriptPath, source, "utf8");
+  }
+  try {
+    const { stdout } = await execFileAsync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-STA",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        helloScriptPath,
+        action,
+      ],
+      { windowsHide: true, timeout: 120000 },
+    );
+    const line = stdout.trim().split(/\r?\n/).filter(Boolean).at(-1) ?? "";
+    if (line === "available" || line === "verified" || line === "canceled") return line;
+    return action === "check" ? "unavailable" : "failed";
+  } catch {
+    return action === "check" ? "unavailable" : "failed";
+  }
+}
+
+ipcMain.handle("hello:available", async () => (await windowsHello("check")) === "available");
+ipcMain.handle("hello:unlock", () => windowsHello("unlock"));
+
+ipcMain.handle("backup:save", async (event, payload) => {
+  const suggested =
+    typeof payload?.suggestedName === "string" && payload.suggestedName.trim()
+      ? payload.suggestedName.trim()
+      : "luckygain-backup.sqlite";
+  const parent = BrowserWindow.fromWebContents(event.sender);
+  const options = {
+    title: "Save LuckyGain backup",
+    defaultPath: path.join(app.getPath("downloads"), suggested),
+    filters: [{ name: "SQLite database", extensions: ["sqlite"] }],
+  };
+  const picked = parent
+    ? await dialog.showSaveDialog(parent, options)
+    : await dialog.showSaveDialog(options);
+  if (picked.canceled || !picked.filePath) return null;
+  const filePath = picked.filePath.toLowerCase().endsWith(".sqlite")
+    ? picked.filePath
+    : `${picked.filePath}.sqlite`;
+  const bytes = payload?.bytes;
+  await writeFile(filePath, Buffer.from(bytes));
+  return filePath;
+});
+
 app.whenReady().then(() => {
-  if (!useDevServer) startWifiRelay();
+  if (!useDevServer) {
+    try {
+      startWifiRelay();
+    } catch (error) {
+      console.error("Wi-Fi sync failed to start", error);
+    }
+  }
   createWindow();
 
   app.on("activate", () => {

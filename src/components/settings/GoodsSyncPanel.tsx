@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
+import { Wifi } from "lucide-react";
 import { Panel, PanelTitle } from "@/components/ui/primitives";
 import type { SyncCounts, SyncProgress } from "@/lib/sync/protocol";
 import { syncConnectedPhone } from "@/lib/sync/syncSession";
@@ -29,6 +30,7 @@ export function GoodsSyncPanel() {
       if (wifiHost.error) setError(wifiHost.error);
       if (wifiHost.link) {
         wifiHost.link.onInbound = () => follow.current(false);
+        wifiHost.link.onWake = () => follow.current(true);
       }
     };
     syncHost();
@@ -70,7 +72,7 @@ export function GoodsSyncPanel() {
 
   return (
     <Panel>
-      <PanelTitle title="Sync goods" />
+      <PanelTitle title="Sync goods" icon={<Wifi className="h-4 w-4" />} />
       <p className="mb-4 text-[13px] leading-relaxed text-muted">
         Use the same Wi-Fi. On the phone, enter this address and code, then
         tap Sync. The newer copy of a good wins on both sides. Projects stay

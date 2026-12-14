@@ -60,6 +60,8 @@ class HomePage extends StatelessWidget {
             ),
           )
         else ...[
+          LgWalletCard(cents: snapshot.walletCents),
+          const SizedBox(height: 12),
           _Stat(label: 'Goods', value: '${snapshot.goodsCount}'),
           const SizedBox(height: 22),
           const LgEyebrow('Recent goods'),
@@ -80,6 +82,16 @@ class HomePage extends StatelessWidget {
                         horizontal: 16,
                         vertical: 14,
                       ),
+                      color: !good.enabled
+                          ? const Color(0xFFFFE4DC)
+                          : good.outsideWallet
+                          ? const Color(0xFFF6EBD2)
+                          : null,
+                      borderColor: !good.enabled
+                          ? Lg.coral
+                          : good.outsideWallet
+                          ? Lg.gold
+                          : null,
                       child: Row(
                         children: [
                           Expanded(
@@ -90,22 +102,35 @@ class HomePage extends StatelessWidget {
                                   good.title,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
+                                  style: TextStyle(
                                     fontFamily: Lg.sans,
                                     fontWeight: FontWeight.w600,
                                     fontSize: 14,
-                                    color: Lg.charcoal,
+                                    color: good.enabled
+                                        ? Lg.charcoal
+                                        : const Color(0xFF8A6258),
+                                    decoration: good.enabled
+                                        ? null
+                                        : TextDecoration.lineThrough,
+                                    decorationColor: Lg.coral,
                                   ),
                                 ),
                                 const SizedBox(height: 3),
                                 Text(
-                                  good.enabled
-                                      ? '${formatDotDate(good.purchasedOn)} · ${whomLabel(good.whom)}'
-                                      : '${formatDotDate(good.purchasedOn)} · ${whomLabel(good.whom)} · Off',
+                                  '${formatDotDate(good.purchasedOn)} · ${whomLabel(good.whom == 'self' ? 'me' : good.whom)}'
+                                  '${good.outsideWallet ? ' · Self' : ''}'
+                                  '${good.enabled ? '' : ' · Off'}',
                                   style: TextStyle(
                                     fontFamily: Lg.sans,
                                     fontSize: 12,
-                                    color: good.enabled ? Lg.muted : Lg.coral,
+                                    fontWeight: good.enabled && !good.outsideWallet
+                                        ? FontWeight.w500
+                                        : FontWeight.w600,
+                                    color: !good.enabled
+                                        ? Lg.coral
+                                        : good.outsideWallet
+                                        ? Lg.goldDark
+                                        : Lg.muted,
                                   ),
                                 ),
                               ],

@@ -193,4 +193,74 @@ describe("mergeGoodsInto", () => {
     live.close();
     incoming.close();
   });
+
+  it("does not count a timestamp-only write as updated", async () => {
+    const SQL = await openSql();
+    const live = new SQL.Database();
+    const incoming = new SQL.Database();
+    schema(live);
+    schema(incoming);
+
+    live.run(
+      `INSERT INTO goods
+        (id, title, price_cents, purchased_on, for_whom, enabled, soft_deleted, created_at, updated_at)
+       VALUES ('swim', 'Swimsuit', 18601, '2026-02-07', 'self', 1, 0, '2026-02-07 00:00:00', '2026-02-07 00:00:00')`,
+    );
+    incoming.run(
+      `INSERT INTO goods
+        (id, title, price_cents, purchased_on, for_whom, enabled, soft_deleted, created_at, updated_at)
+       VALUES ('swim', 'Swimsuit', 18601, '2026-02-07', 'self', 1, 0, '2026-02-07 00:00:00', '2026-10-31 12:00:00')`,
+    );
+
+    const result = mergeGoodsInto(live, incoming);
+    expect(result).toEqual({
+      inserted: 0,
+      updated: 0,
+      unchanged: 1,
+      changes: [],
+    });
+    expect(
+      one(live, `SELECT updated_at FROM goods WHERE id = 'swim'`).updated_at,
+    ).toBe("2026-02-07 00:00:00");
+
+    live.close();
+    incoming.close();
+  });
+
+  it("applies a newer phone delete and keeps a newer live good", async () => {
+    const SQL = await openSql();
+    const live = new SQL.Database();
+    const incoming = new SQL.Database();
+    schema(live);
+    schema(incoming);
+
+    live.run(
+      `INSERT INTO goods
+        (id, title, price_cents, purchased_on, for_whom, enabled, soft_deleted, created_at, updated_at)
+       VALUES ('coat', 'Coat', 1000, '2026-08-09', 'me', 1, 0, '2026-08-09 02:51:24', '2026-08-09 02:51:24')`,
+    );
+    incoming.run(
+      `INSERT INTO goods
+        (id, title, price_cents, purchased_on, for_whom, enabled, soft_deleted, created_at, updated_at)
+       VALUES ('coat', 'Coat', 1000, '2026-08-09', 'me', 1, 1, '2026-08-09 02:51:24', '2026-10-31 12:00:00')`,
+    );
+
+    const applied = mergeGoodsInto(live, incoming);
+    expect(applied.updated).toBe(1);
+    expect(one(live, `SELECT soft_deleted FROM goods WHERE id = 'coat'`).soft_deleted).toBe(
+      1,
+    );
+
+    live.run(
+      `UPDATE goods SET soft_deleted = 0, updated_at = '2026-11-02 12:00:00' WHERE id = 'coat'`,
+    );
+    const kept = mergeGoodsInto(live, incoming);
+    expect(kept.updated).toBe(0);
+    expect(one(live, `SELECT soft_deleted FROM goods WHERE id = 'coat'`).soft_deleted).toBe(
+      0,
+    );
+
+    live.close();
+    incoming.close();
+  });
 });

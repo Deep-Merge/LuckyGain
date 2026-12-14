@@ -1,4 +1,16 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import {
+  Check,
+  Database,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Lock,
+  LockKeyhole,
+  Repeat,
+  ShieldCheck,
+  ShieldAlert,
+} from "lucide-react";
 import {
   changePassword,
   hasPassword,
@@ -13,6 +25,7 @@ import {
 import type { SettingsSnapshot } from "@/lib/db/domain";
 import { Panel, PanelTitle, Pill } from "@/components/ui/primitives";
 import { GoodsSyncPanel } from "@/components/settings/GoodsSyncPanel";
+import { RecipientsPanel } from "@/components/settings/RecipientsPanel";
 import { cn } from "@/lib/cn";
 
 const btnPrimary =
@@ -47,11 +60,13 @@ export function SettingsPage({
   }, [snapshot.usdCnyRate]);
 
   return (
-    <div className="grid max-w-4xl gap-4">
+    <div className="mx-auto grid w-full max-w-4xl gap-5">
       <PasswordPanel onPasswordChanged={onPasswordChanged} />
 
+      <RecipientsPanel />
+
       <Panel>
-        <PanelTitle title="Exchange rate" />
+        <PanelTitle title="Exchange rate" icon={<Repeat className="h-4 w-4" />} />
         <p className="mb-3 text-[13px] leading-relaxed text-muted">
           Used on Insights → Freelance to convert USD ↔ Yuan for in-hand
           amounts.
@@ -62,7 +77,7 @@ export function SettingsPage({
               1 USD = CNY
             </span>
             <input
-              className="field h-10 w-[140px] tabular"
+              className="field h-10 w-[140px] tabular font-semibold"
               inputMode="decimal"
               value={rateDraft}
               onChange={(e) => {
@@ -95,13 +110,13 @@ export function SettingsPage({
       <GoodsSyncPanel />
 
       <Panel>
-        <PanelTitle title="Backup & data" />
+        <PanelTitle title="Backup & data" icon={<Database className="h-4 w-4" />} />
         <p className="mb-4 text-[13px] leading-relaxed text-muted">
           Download a{" "}
           <code className="rounded bg-ivory-deep px-1.5 py-0.5 text-[12px]">
             .sqlite
           </code>{" "}
-          snapshot anytime — it goes to your Downloads folder. Restore replaces
+          snapshot anytime — choose the folder when you save. Restore replaces
           the ledger on this computer. Merge goods brings a phone backup in
           beside the projects already here: a good is copied when the phone
           copy is newer, including its photo and wallet lines.
@@ -111,14 +126,18 @@ export function SettingsPage({
             type="button"
             className={btnPrimary}
             onClick={() => {
-              try {
-                setBackupName(downloadDatabaseBackup());
-                setMergeNote(null);
-              } catch (e) {
-                window.alert(
-                  e instanceof Error ? e.message : "Could not create backup",
-                );
-              }
+              void (async () => {
+                try {
+                  const saved = await downloadDatabaseBackup();
+                  if (!saved) return;
+                  setBackupName(saved);
+                  setMergeNote(null);
+                } catch (e) {
+                  window.alert(
+                    e instanceof Error ? e.message : "Could not create backup",
+                  );
+                }
+              })();
             }}
           >
             Download database backup
@@ -229,14 +248,74 @@ export function SettingsPage({
         ) : null}
         {backupName ? (
           <p className="mt-3 text-[12.5px] text-emerald">
-            Saved as{" "}
+            Saved to{" "}
             <code className="rounded bg-ivory-deep px-1.5 py-0.5 text-[12px]">
               {backupName}
-            </code>{" "}
-            — check your Downloads folder.
+            </code>
           </p>
         ) : null}
       </Panel>
+    </div>
+  );
+}
+
+function passwordStrength(pw: string): { score: number; label: string } {
+  const v = pw.trim();
+  if (!v) return { score: 0, label: "" };
+  let score = 0;
+  if (v.length >= 4) score += 1;
+  if (v.length >= 8) score += 1;
+  if (/[A-Z]/.test(v) && /[a-z]/.test(v)) score += 1;
+  if (/\d/.test(v) && /[^A-Za-z0-9]/.test(v)) score += 1;
+  else if (/\d/.test(v) || /[^A-Za-z0-9]/.test(v)) score += 0.5;
+  const s = Math.min(4, Math.max(1, Math.round(score)));
+  return { score: s, label: ["", "Weak", "Fair", "Good", "Strong"][s] };
+}
+
+const STRENGTH_COLOR = ["", "#E38874", "#D9A441", "#8BBF6A", "#3CB884"];
+
+function SecretField({
+  value,
+  onChange,
+  placeholder,
+  autoComplete,
+  icon,
+  trailing,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  placeholder: string;
+  autoComplete: string;
+  icon: ReactNode;
+  trailing?: ReactNode;
+}) {
+  const [show, setShow] = useState(false);
+  return (
+    <div className="lux-field">
+      {icon}
+      <input
+        type={show ? "text" : "password"}
+        autoComplete={autoComplete}
+        placeholder={placeholder}
+        className="field"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        required
+      />
+      {trailing ? (
+        <span className="pointer-events-none absolute right-11 text-emerald">
+          {trailing}
+        </span>
+      ) : null}
+      <button
+        type="button"
+        className="lux-field__action"
+        onClick={() => setShow((v) => !v)}
+        aria-label={show ? "Hide password" : "Show password"}
+        tabIndex={-1}
+      >
+        {show ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+      </button>
     </div>
   );
 }
@@ -254,11 +333,19 @@ function PasswordPanel({
   const [okMsg, setOkMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  const strength = passwordStrength(next);
+  const matches = confirm.length > 0 && next.trim() === confirm.trim();
+  const mismatch = confirm.length > 0 && !matches;
+
+  function clearNotes() {
+    setError(null);
+    setOkMsg(null);
+  }
+
   async function submit(e: FormEvent) {
     e.preventDefault();
     setBusy(true);
-    setError(null);
-    setOkMsg(null);
+    clearNotes();
     try {
       if (next.trim().length < 4) {
         setError("Password must be at least 4 characters");
@@ -288,96 +375,146 @@ function PasswordPanel({
   }
 
   return (
-    <Panel>
-      <PanelTitle
-        title="Password"
-        action={
-          <Pill tone={secured ? "success" : "neutral"}>
-            {secured ? "Protected" : "Not set"}
-          </Pill>
-        }
-      />
-      <p className="mb-4 text-[13px] leading-relaxed text-muted">
-        {secured
-          ? "Change the password used to unlock LuckyGain on this device. Logging out locks this tab until you enter it again."
-          : "Set a password to protect this local ledger. After saving, Log out appears in the sidebar."}
-      </p>
-      <form onSubmit={submit} className="grid max-w-md gap-3">
-        {secured ? (
-          <label className="block">
-            <span className="mb-1 block text-[11px] font-medium uppercase tracking-[0.06em] text-muted">
-              Current password
+    <Panel className="!p-0 overflow-hidden">
+      <div className="grid md:grid-cols-[17rem_1fr]">
+        {/* Status side */}
+        <div className="lux-vault m-3 flex flex-col justify-between gap-6 md:mr-0">
+          <div>
+            <span className="lux-vault__ring">
+              {secured ? (
+                <ShieldCheck className="h-6 w-6" strokeWidth={1.6} />
+              ) : (
+                <ShieldAlert className="h-6 w-6" strokeWidth={1.6} />
+              )}
             </span>
-            <input
-              type="password"
-              autoComplete="current-password"
-              className="field h-10 w-full"
-              value={current}
-              onChange={(e) => {
-                setCurrent(e.target.value);
-                setError(null);
-                setOkMsg(null);
-              }}
-              required
-            />
-          </label>
-        ) : null}
-        <label className="block">
-          <span className="mb-1 block text-[11px] font-medium uppercase tracking-[0.06em] text-muted">
-            {secured ? "New password" : "Password"}
-          </span>
-          <input
-            type="password"
-            autoComplete="new-password"
-            className="field h-10 w-full"
-            value={next}
-            onChange={(e) => {
-              setNext(e.target.value);
-              setError(null);
-              setOkMsg(null);
-            }}
-            required
-            minLength={4}
-          />
-        </label>
-        <label className="block">
-          <span className="mb-1 block text-[11px] font-medium uppercase tracking-[0.06em] text-muted">
-            Confirm password
-          </span>
-          <input
-            type="password"
-            autoComplete="new-password"
-            className="field h-10 w-full"
-            value={confirm}
-            onChange={(e) => {
-              setConfirm(e.target.value);
-              setError(null);
-              setOkMsg(null);
-            }}
-            required
-            minLength={4}
-          />
-        </label>
-        {error ? (
-          <p className="text-[12.5px] text-coral">{error}</p>
-        ) : null}
-        {okMsg ? (
-          <p className="text-[12.5px] text-emerald">{okMsg}</p>
-        ) : null}
-        <div>
-          <button
-            type="submit"
-            disabled={busy || next.trim().length < 4}
-            className={cn(btnPrimary)}
-          >
-            {busy
-              ? "Saving…"
-              : secured
-                ? "Update password"
-                : "Set password"}
-          </button>
+            <div className="lux-eyebrow mt-5">Ledger security</div>
+            <div className="mt-1.5 font-display text-[22px] font-semibold tracking-tight text-[#f6efe0]">
+              {secured ? "Protected" : "Not protected"}
+            </div>
+            <p className="lux-sub mt-2 text-[12px] leading-relaxed">
+              {secured
+                ? "LuckyGain asks for your password when it opens. Log out from the sidebar to lock it now."
+                : "Anyone who opens this computer can see your ledger. Set a password to lock it."}
+            </p>
+          </div>
+          <div className="flex items-center gap-2 text-[11px] text-[#e9cf95]">
+            <Lock className="h-3.5 w-3.5" />
+            Stored only on this device
+          </div>
         </div>
-      </form>
+
+        {/* Form side */}
+        <form onSubmit={submit} className="flex flex-col gap-4 p-6 md:p-7">
+          <div>
+            <h2 className="font-display text-[19px] font-semibold tracking-tight text-charcoal">
+              {secured ? "Change password" : "Set a password"}
+            </h2>
+            <p className="mt-1 text-[12.5px] text-muted">
+              At least 4 characters. A longer phrase is safer.
+            </p>
+          </div>
+
+          {secured ? (
+            <label className="block">
+              <span className="mb-1.5 block text-[10.5px] font-semibold tracking-[0.12em] text-muted uppercase">
+                Current password
+              </span>
+              <SecretField
+                value={current}
+                onChange={(v) => {
+                  setCurrent(v);
+                  clearNotes();
+                }}
+                placeholder="Your current password"
+                autoComplete="current-password"
+                icon={<KeyRound />}
+              />
+            </label>
+          ) : null}
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <label className="block">
+              <span className="mb-1.5 block text-[10.5px] font-semibold tracking-[0.12em] text-muted uppercase">
+                {secured ? "New password" : "Password"}
+              </span>
+              <SecretField
+                value={next}
+                onChange={(v) => {
+                  setNext(v);
+                  clearNotes();
+                }}
+                placeholder="New password"
+                autoComplete="new-password"
+                icon={<LockKeyhole />}
+              />
+            </label>
+            <label className="block">
+              <span className="mb-1.5 block text-[10.5px] font-semibold tracking-[0.12em] text-muted uppercase">
+                Confirm
+              </span>
+              <SecretField
+                value={confirm}
+                onChange={(v) => {
+                  setConfirm(v);
+                  clearNotes();
+                }}
+                placeholder="Type it again"
+                autoComplete="new-password"
+                icon={<LockKeyhole />}
+                trailing={matches ? <Check className="h-4 w-4" /> : null}
+              />
+            </label>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <div className="lux-strength flex-1" aria-hidden>
+              {[1, 2, 3, 4].map((n) => (
+                <span
+                  key={n}
+                  style={
+                    strength.score >= n
+                      ? { background: STRENGTH_COLOR[strength.score] }
+                      : undefined
+                  }
+                />
+              ))}
+            </div>
+            <span
+              className="w-14 text-right text-[11px] font-semibold"
+              style={{ color: STRENGTH_COLOR[strength.score] || undefined }}
+            >
+              {strength.label || " "}
+            </span>
+          </div>
+
+          {mismatch ? (
+            <p className="-mt-1 text-[12px] text-coral">
+              Passwords don’t match yet
+            </p>
+          ) : null}
+          {error ? <p className="text-[12.5px] text-coral">{error}</p> : null}
+          {okMsg ? (
+            <p className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-emerald">
+              <Check className="h-4 w-4" /> {okMsg}
+            </p>
+          ) : null}
+
+          <div className="flex items-center justify-end gap-3 border-t border-line/70 pt-4">
+            <button
+              type="submit"
+              disabled={busy || next.trim().length < 4 || !matches}
+              className={cn("lux-btn-gold pressable")}
+            >
+              <ShieldCheck className="h-4 w-4" />
+              {busy
+                ? "Saving…"
+                : secured
+                  ? "Update password"
+                  : "Protect my ledger"}
+            </button>
+          </div>
+        </form>
+      </div>
     </Panel>
   );
 }

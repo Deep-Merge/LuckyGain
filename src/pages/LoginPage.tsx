@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { ArrowRight, Lock, ShieldCheck } from "lucide-react";
+import { ArrowRight, Fingerprint, Lock, ShieldCheck } from "lucide-react";
 import { markSessionUnlocked, verifyPassword } from "@/lib/auth";
 import { publicAsset } from "@/lib/publicAsset";
 
@@ -58,6 +58,7 @@ export function LoginPage({ onUnlocked }: { onUnlocked: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [readOnly, setReadOnly] = useState(true);
+  const [fingerprint, setFingerprint] = useState(false);
 
   useEffect(() => {
     setError(null);
@@ -70,12 +71,39 @@ export function LoginPage({ onUnlocked }: { onUnlocked: () => void }) {
     return () => window.clearTimeout(t);
   }, []);
 
-  async function submit(e: FormEvent) {
-    e.preventDefault();
+  useEffect(() => {
+    const ask = window.luckygain?.helloAvailable;
+    if (!ask) return;
+    void ask()
+      .then((ready) => setFingerprint(ready))
+      .catch(() => setFingerprint(false));
+  }, []);
+
+  async function unlockWithFingerprint() {
+    const ask = window.luckygain?.helloUnlock;
+    if (!ask) return;
     setBusy(true);
     setError(null);
     try {
-      const ok = await verifyPassword(password);
+      const result = await ask();
+      if (result === "verified") {
+        markSessionUnlocked();
+        onUnlocked();
+        return;
+      }
+      if (result !== "canceled") setError("Fingerprint was not accepted");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not unlock");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function unlockWith(value: string) {
+    setBusy(true);
+    setError(null);
+    try {
+      const ok = await verifyPassword(value);
       if (!ok) {
         setError("Incorrect password");
         return;
@@ -87,6 +115,11 @@ export function LoginPage({ onUnlocked }: { onUnlocked: () => void }) {
     } finally {
       setBusy(false);
     }
+  }
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    await unlockWith(password);
   }
 
   return (
@@ -162,7 +195,15 @@ export function LoginPage({ onUnlocked }: { onUnlocked: () => void }) {
               className="login-card__field"
               value={password}
               onFocus={() => setReadOnly(false)}
-              onChange={(e) => setPasswordInput(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                const filledByMouse = next.length - password.length > 1;
+                setReadOnly(false);
+                setPasswordInput(next);
+                if (filledByMouse && next.trim().length >= 4) {
+                  void unlockWith(next);
+                }
+              }}
               required
               minLength={4}
             />
@@ -172,6 +213,18 @@ export function LoginPage({ onUnlocked }: { onUnlocked: () => void }) {
 
         {error ? (
           <p className="mt-3 text-left text-[12.5px] text-coral">{error}</p>
+        ) : null}
+
+        {fingerprint ? (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void unlockWithFingerprint()}
+            className="pressable mt-3 flex h-11 w-full items-center justify-center gap-2 rounded-2xl border border-[color-mix(in_srgb,var(--color-gold)_35%,transparent)] bg-white/70 text-[13px] font-semibold text-[#7a5b1f]"
+          >
+            <Fingerprint className="h-4 w-4" strokeWidth={1.75} />
+            Unlock with fingerprint
+          </button>
         ) : null}
 
         <button

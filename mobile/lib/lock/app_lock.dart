@@ -31,6 +31,32 @@ class AppLock extends ChangeNotifier {
   /// Set while a system sheet (file picker, share, fingerprint) is open.
   var suppressLock = false;
 
+  /// Screenshot trips: leaving the app to capture another screen and coming
+  /// back must not ask for the fingerprint. Limited to [captureGrace] from
+  /// the moment Screen was tapped, so a forgotten trip still locks.
+  static const captureGrace = Duration(minutes: 5);
+  DateTime? _captureStartedAt;
+
+  void beginCapture() => _captureStartedAt = DateTime.now();
+
+  /// True while a screenshot trip started within [captureGrace].
+  bool get inCaptureGrace {
+    final started = _captureStartedAt;
+    if (started == null) return false;
+    if (DateTime.now().difference(started) <= captureGrace) return true;
+    _captureStartedAt = null;
+    return false;
+  }
+
+  /// Ends the grace a moment later, so the "resumed" event that brings the
+  /// shot back is still covered.
+  void endCapture() {
+    final started = _captureStartedAt;
+    Future<void>.delayed(const Duration(seconds: 3), () {
+      if (identical(_captureStartedAt, started)) _captureStartedAt = null;
+    });
+  }
+
   Future<void> load() async {
     try {
       final saltText = await _storage.read(key: _saltKey);
@@ -58,7 +84,7 @@ class AppLock extends ChangeNotifier {
   }
 
   void lock() {
-    if (suppressLock || !hasPassword || !unlocked) return;
+    if (suppressLock || inCaptureGrace || !hasPassword || !unlocked) return;
     unlocked = false;
     notifyListeners();
   }

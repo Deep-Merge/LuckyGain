@@ -6,12 +6,14 @@ export type WifiInfo = {
   port: number;
   ips: string[];
   code: string;
+  vpn?: boolean;
 };
 
 type SyncFrame =
   | { k: "sync"; m: SyncMessage }
   | { k: "peer"; connected: boolean }
   | { k: "open"; url: string }
+  | { k: "wake" }
   | { k: "reject"; message: string };
 
 export async function readWifiInfo(): Promise<WifiInfo> {
@@ -26,6 +28,7 @@ export class WifiSyncLink {
   private readonly inbox = new MessageInbox();
   private readonly socket: WebSocket;
   onInbound: (() => void) | null = null;
+  onWake: (() => void) | null = null;
   onPeer: ((connected: boolean) => void) | null = null;
   onOpenUrl: ((url: string) => void) | null = null;
   onDead: (() => void) | null = null;
@@ -94,6 +97,10 @@ export class WifiSyncLink {
     if (frame.k === "open") {
       const url = frame.url.trim();
       if (url) this.onOpenUrl?.(url);
+      return;
+    }
+    if (frame.k === "wake") {
+      this.onWake?.();
       return;
     }
     if (frame.k !== "sync") return;

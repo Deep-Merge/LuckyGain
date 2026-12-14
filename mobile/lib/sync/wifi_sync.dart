@@ -32,24 +32,37 @@ class WifiPhoneLink implements GoodsSyncPeer {
 
   Future<void> begin({bool lead = true}) {
     if (_busy || _arming) return _running ?? Future.value();
+    _busy = true;
     final run = _arm(lead);
     _running = run;
     return run;
   }
 
-  Future<void> _arm(bool lead) async {
-    if (lead) {
-      _arming = true;
-      try {
-        await Future<void>.delayed(const Duration(milliseconds: 320));
-        if (_heard) lead = false;
-      } finally {
-        _arming = false;
-      }
+  Future<void> requestSync() {
+    return begin(lead: false);
+  }
+
+  Future<void> sendWake() async {
+    final socket = _socket;
+    if (socket == null) {
+      throw const FormatException('The computer disconnected.');
     }
-    if (_busy) return;
-    _busy = true;
+    socket.add(jsonEncode({'k': 'wake'}));
+  }
+
+  Future<void> _arm(bool lead) async {
     try {
+      if (!lead) {
+        await sendWake();
+      } else {
+        _arming = true;
+        try {
+          await Future<void>.delayed(const Duration(milliseconds: 320));
+          if (_heard) lead = false;
+        } finally {
+          _arming = false;
+        }
+      }
       final outcome = await runPhoneSync(
         link: this,
         store: store,
@@ -176,6 +189,7 @@ class WifiPhoneLink implements GoodsSyncPeer {
       onChange?.call();
       return;
     }
+    if (kind == 'open') return;
     if (kind != 'sync' || frame['m'] is! Map) return;
     final incoming = Map<String, dynamic>.from(frame['m'] as Map);
     _heard = incoming['t'] == 'hello' ? true : _heard;

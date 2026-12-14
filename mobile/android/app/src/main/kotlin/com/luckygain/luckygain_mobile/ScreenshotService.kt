@@ -45,8 +45,12 @@ class ScreenshotService : Service() {
     private var reader: ImageReader? = null
     private var display: VirtualDisplay? = null
     private var button: View? = null
+    /** Small "returning" pill shown after a shot. Keeping a visible overlay
+     *  window is what lets Android 15+ bring the app back from the background. */
+    private var pill: android.widget.TextView? = null
     private var windowManager: WindowManager? = null
     @Volatile private var closed = false
+    @Volatile private var awaitingFrame = false
     private var frames = 0
     private var projectionHeld = false
 
@@ -181,10 +185,24 @@ class ScreenshotService : Service() {
         if (closed || ShotSession.capturing) return
         ShotSession.capturing = true
         removeButton()
-        handler?.postDelayed({ openDisplay() }, 280) ?: failAndKeep(
+        handler?.postDelayed({
+            if (display == null) openDisplay() else requestFrame()
+        }, 280) ?: failAndKeep(
             "failed",
             "Could not take that screenshot.",
         )
+    }
+
+    private fun requestFrame() {
+        if (closed) return
+        frames = 0
+        awaitingFrame = true
+        handler?.postDelayed({
+            if (!closed && awaitingFrame && frames < 2 && ShotSession.capturing) {
+                awaitingFrame = false
+                failAndKeep("failed", "Could not take that screenshot.")
+            }
+        }, 1600)
     }
 
     private fun openDisplay() {
@@ -200,14 +218,19 @@ class ScreenshotService : Service() {
         val imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
         reader = imageReader
         frames = 0
+        awaitingFrame = true
         imageReader.setOnImageAvailableListener({ source ->
             val image = source.acquireLatestImage() ?: return@setOnImageAvailableListener
+            if (!awaitingFrame) {
+                image.close()
+                return@setOnImageAvailableListener
+            }
             frames += 1
             if (frames < 2) {
                 image.close()
                 return@setOnImageAvailableListener
             }
-            imageReader.setOnImageAvailableListener(null, null)
+            awaitingFrame = false
             try {
                 val bytes = imageToJpeg(image)
                 image.close()
@@ -229,11 +252,13 @@ class ScreenshotService : Service() {
                 handler,
             )
         } catch (_: Exception) {
+            awaitingFrame = false
             failAndKeep("failed", "Could not take that screenshot.")
             return
         }
         handler?.postDelayed({
-            if (!closed && frames < 2 && ShotSession.capturing) {
+            if (!closed && awaitingFrame && frames < 2 && ShotSession.capturing) {
+                awaitingFrame = false
                 failAndKeep("failed", "Could not take that screenshot.")
             }
         }, 1600)
@@ -242,12 +267,70 @@ class ScreenshotService : Service() {
     private fun deliver(bytes: ByteArray) {
         main.post {
             closed = false
-            releaseDisplay()
+            awaitingFrame = false
             removeButton()
             ShotSession.overlayShowing = false
             ShotSession.hold(bytes)
-            bringAppForward()
+            // Show the pill first: the screenshot is already taken, and a visible
+            // overlay makes the background activity start allowed.
+            showReturnPill()
+            main.postDelayed({ bringAppForward() }, 60)
+            // If the phone still blocks it (some vendor ROMs), ask for one tap.
+            main.postDelayed({ pill?.let { offerTapToReturn(it) } }, 1500)
+            // Never leave the pill behind.
+            main.postDelayed({ removeReturnPill() }, 30_000)
             notifyReady()
+        }
+    }
+
+    private fun showReturnPill() {
+        if (pill != null) return
+        val wm = windowManager ?: getSystemService(WindowManager::class.java).also {
+            windowManager = it
+        }
+        val view = android.widget.TextView(this).apply {
+            text = "Opening LuckyGain…"
+            setTextColor(0xFF3A3124.toInt())
+            textSize = 14f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dp(22).toFloat()
+                setColor(0xF2FBF8F2.toInt())
+                setStroke(dp(1), 0xFFC19A55.toInt())
+            }
+            elevation = dp(6).toFloat()
+            setOnClickListener { bringAppForward() }
+        }
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = dp(56)
+        }
+        try {
+            wm.addView(view, params)
+            pill = view
+        } catch (_: Exception) {
+            pill = null
+        }
+    }
+
+    private fun offerTapToReturn(view: android.widget.TextView) {
+        view.text = "Screenshot ready · Tap to open LuckyGain"
+    }
+
+    private fun removeReturnPill() {
+        val view = pill ?: return
+        pill = null
+        try {
+            windowManager?.removeView(view)
+        } catch (_: Exception) {
         }
     }
 
@@ -304,8 +387,8 @@ class ScreenshotService : Service() {
 
     private fun failAndKeep(code: String, message: String) {
         closed = false
+        awaitingFrame = false
         ShotSession.capturing = false
-        releaseDisplay()
         removeButton()
         ShotSession.overlayShowing = false
         ShotSession.fail(code, message)
@@ -326,7 +409,9 @@ class ScreenshotService : Service() {
     }
 
     private fun releaseAll() {
+        removeReturnPill()
         closed = true
+        awaitingFrame = false
         projectionHeld = false
         releaseDisplay()
         try {
@@ -475,6 +560,12 @@ class ScreenshotService : Service() {
                 service.removeButton()
                 service.notifyReady()
             }
+        }
+
+        /** Called when the app is back in front after a shot. */
+        fun appReturned() {
+            val service = live ?: return
+            service.main.post { service.removeReturnPill() }
         }
     }
 }

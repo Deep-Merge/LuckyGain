@@ -1,10 +1,11 @@
 import 'package:flutter/material.dart';
 
-const lgMove = Duration(milliseconds: 380);
-const lgSettle = Duration(milliseconds: 280);
+const lgMove = Duration(milliseconds: 220);
+const lgSettle = Duration(milliseconds: 180);
+const lgTab = Duration(milliseconds: 180);
 
-const _ease = Curves.easeOutCubic;
-const _easeBack = Curves.easeInCubic;
+const _ease = Cubic(0.16, 1, 0.3, 1);
+const _easeBack = Cubic(0.4, 0, 0.2, 1);
 
 /// Quiet fade and a short slide for every pushed screen.
 class LgPageTransitionsBuilder extends PageTransitionsBuilder {
@@ -29,17 +30,17 @@ class LgPageTransitionsBuilder extends PageTransitionsBuilder {
       reverseCurve: _easeBack,
     );
     return FadeTransition(
-      opacity: Tween<double>(begin: 1, end: 0.94).animate(leave),
+      opacity: Tween<double>(begin: 1, end: 0.92).animate(leave),
       child: SlideTransition(
         position: Tween<Offset>(
           begin: Offset.zero,
-          end: const Offset(-0.04, 0),
+          end: const Offset(-0.03, 0),
         ).animate(leave),
         child: FadeTransition(
-          opacity: enter,
+          opacity: Tween<double>(begin: 0.72, end: 1).animate(enter),
           child: SlideTransition(
             position: Tween<Offset>(
-              begin: const Offset(0.06, 0),
+              begin: const Offset(0.035, 0),
               end: Offset.zero,
             ).animate(enter),
             child: child,
@@ -79,7 +80,8 @@ class LgTabStage extends StatefulWidget {
   State<LgTabStage> createState() => _LgTabStageState();
 }
 
-class _LgTabStageState extends State<LgTabStage> with TickerProviderStateMixin {
+class _LgTabStageState extends State<LgTabStage>
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   late final AnimationController _motion;
   late final AnimationController _spring;
 
@@ -87,6 +89,7 @@ class _LgTabStageState extends State<LgTabStage> with TickerProviderStateMixin {
   int? _incoming;
   var _drag = 0.0;
   var _springFrom = 0.0;
+  var _soft = false;
   var _width = 1.0;
   var _reduceMotion = false;
 
@@ -94,10 +97,11 @@ class _LgTabStageState extends State<LgTabStage> with TickerProviderStateMixin {
   void initState() {
     super.initState();
     _settled = widget.index;
-    _motion = AnimationController(vsync: this, duration: lgMove)
+    WidgetsBinding.instance.addObserver(this);
+    _motion = AnimationController(vsync: this, duration: lgTab)
       ..addListener(_onMotion)
       ..addStatusListener(_onMotionStatus);
-    _spring = AnimationController(vsync: this, duration: lgSettle)
+    _spring = AnimationController(vsync: this, duration: lgTab)
       ..addListener(_onSpring);
   }
 
@@ -122,9 +126,33 @@ class _LgTabStageState extends State<LgTabStage> with TickerProviderStateMixin {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _motion.dispose();
     _spring.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused) {
+      _releaseMotion();
+    }
+  }
+
+  void _releaseMotion() {
+    if (!mounted) return;
+    if (_drag == 0 && _incoming == null) return;
+    _spring.stop();
+    _motion.stop();
+    _motion.value = 0;
+    setState(() {
+      _drag = 0;
+      _incoming = null;
+      _soft = false;
+    });
+    widget.onVisual(_settled.toDouble());
   }
 
   void _onMotion() {
@@ -142,12 +170,14 @@ class _LgTabStageState extends State<LgTabStage> with TickerProviderStateMixin {
     setState(() {
       _settled = dest;
       _incoming = null;
+      _soft = false;
     });
     widget.onVisual(dest.toDouble());
   }
 
   void _onSpring() {
-    setState(() => _drag = _springFrom * (1 - _spring.value));
+    final t = _ease.transform(_spring.value);
+    setState(() => _drag = _springFrom * (1 - t));
     widget.onVisual(_settled - _drag / _width);
   }
 
@@ -168,7 +198,11 @@ class _LgTabStageState extends State<LgTabStage> with TickerProviderStateMixin {
       widget.onVisual(next.toDouble());
       return;
     }
-    setState(() => _incoming = next);
+    _motion.duration = lgTab;
+    setState(() {
+      _soft = true;
+      _incoming = next;
+    });
     _motion.forward(from: 0);
   }
 
@@ -178,7 +212,7 @@ class _LgTabStageState extends State<LgTabStage> with TickerProviderStateMixin {
     var next = _drag + delta;
     final atStart = _settled == 0 && next > 0;
     final atEnd = _settled == widget.children.length - 1 && next < 0;
-    if (atStart || atEnd) next = _drag + delta * 0.28;
+    if (atStart || atEnd) next = _drag + delta * 0.55;
     setState(() => _drag = next);
     widget.onVisual(_settled - _drag / _width);
   }
@@ -186,16 +220,17 @@ class _LgTabStageState extends State<LgTabStage> with TickerProviderStateMixin {
   void _endDrag(double velocity) {
     if (_incoming != null) return;
     final progress = -_drag / _width;
-    final flickNext = velocity < -900;
-    final flickPrev = velocity > 900;
+    final flickNext = velocity < -420;
+    final flickPrev = velocity > 420;
     final goNext =
         _settled < widget.children.length - 1 &&
-        (flickNext || (progress > 0.22 && !flickPrev));
+        (flickNext || (progress > 0.16 && !flickPrev));
     final goPrev =
-        _settled > 0 && (flickPrev || (progress < -0.22 && !flickNext));
+        _settled > 0 && (flickPrev || (progress < -0.16 && !flickNext));
     if (goNext || goPrev) {
       final dest = goNext ? _settled + 1 : _settled - 1;
       final traveled = (goNext ? progress : -progress).clamp(0.0, 1.0);
+      _soft = false;
       setState(() {
         _drag = 0;
         _incoming = dest;
@@ -206,7 +241,7 @@ class _LgTabStageState extends State<LgTabStage> with TickerProviderStateMixin {
       _motion.animateTo(
         1,
         duration: Duration(
-          milliseconds: (lgMove.inMilliseconds * remain).round(),
+          milliseconds: (160 * remain).round().clamp(90, 160),
         ),
         curve: _ease,
       );
@@ -219,6 +254,13 @@ class _LgTabStageState extends State<LgTabStage> with TickerProviderStateMixin {
   Offset _offsetFor(int index) {
     final width = _width;
     final incoming = _incoming;
+    if (incoming != null && _soft) {
+      final t = _motion.value;
+      final dir = incoming > _settled ? 1.0 : -1.0;
+      const travel = 22.0;
+      if (index == _settled) return Offset(-dir * travel * t, 0);
+      if (index == incoming) return Offset(dir * travel * (1 - t), 0);
+    }
     if (incoming != null) {
       final t = _motion.value;
       final dir = incoming > _settled ? 1.0 : -1.0;
@@ -231,6 +273,14 @@ class _LgTabStageState extends State<LgTabStage> with TickerProviderStateMixin {
       if (index == _settled - 1 && _drag > 0) return Offset(-width + _drag, 0);
     }
     return Offset.zero;
+  }
+
+  double _opacityFor(int index) {
+    if (!_soft || _incoming == null) return 1;
+    final t = _motion.value;
+    if (index == _settled) return 1 - t;
+    if (index == _incoming) return t;
+    return 0;
   }
 
   bool _shown(int index) {
@@ -246,10 +296,10 @@ class _LgTabStageState extends State<LgTabStage> with TickerProviderStateMixin {
       builder: (context, constraints) {
         _width = constraints.maxWidth <= 0 ? 1 : constraints.maxWidth;
         final moving = _incoming != null || _drag != 0;
-        return GestureDetector(
-          onHorizontalDragUpdate: (details) => _onDrag(details.delta.dx),
-          onHorizontalDragEnd: (details) =>
-              _endDrag(details.velocity.pixelsPerSecond.dx),
+        return _LooseSwipe(
+          onUpdate: _onDrag,
+          onEnd: _endDrag,
+          onCancel: _releaseMotion,
           child: ClipRect(
             child: Stack(
               fit: StackFit.expand,
@@ -262,9 +312,12 @@ class _LgTabStageState extends State<LgTabStage> with TickerProviderStateMixin {
                       enabled: _shown(i),
                       child: IgnorePointer(
                         ignoring: moving || i != _settled,
-                        child: Transform.translate(
-                          offset: _offsetFor(i),
-                          child: RepaintBoundary(child: widget.children[i]),
+                        child: Opacity(
+                          opacity: _opacityFor(i),
+                          child: Transform.translate(
+                            offset: _offsetFor(i),
+                            child: RepaintBoundary(child: widget.children[i]),
+                          ),
                         ),
                       ),
                     ),
@@ -274,6 +327,96 @@ class _LgTabStageState extends State<LgTabStage> with TickerProviderStateMixin {
           ),
         );
       },
+    );
+  }
+}
+
+/// Horizontal tab swipe that lets a vertical scroll win, and always lets go
+/// if the finger is cancelled (for example when a browser opens).
+class _LooseSwipe extends StatefulWidget {
+  const _LooseSwipe({
+    required this.child,
+    required this.onUpdate,
+    required this.onEnd,
+    required this.onCancel,
+  });
+
+  final Widget child;
+  final ValueChanged<double> onUpdate;
+  final ValueChanged<double> onEnd;
+  final VoidCallback onCancel;
+
+  @override
+  State<_LooseSwipe> createState() => _LooseSwipeState();
+}
+
+class _LooseSwipeState extends State<_LooseSwipe> {
+  int? _pointer;
+  Offset? _origin;
+  Offset? _last;
+  Duration? _lastTime;
+  var _horizontal = false;
+  var _rejected = false;
+
+  void _reset() {
+    _pointer = null;
+    _origin = null;
+    _last = null;
+    _lastTime = null;
+    _horizontal = false;
+    _rejected = false;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (event) {
+        if (_pointer != null) return;
+        _pointer = event.pointer;
+        _origin = event.position;
+        _last = event.position;
+        _lastTime = event.timeStamp;
+      },
+      onPointerMove: (event) {
+        if (event.pointer != _pointer || _origin == null || _rejected) return;
+        final total = event.position - _origin!;
+        if (!_horizontal) {
+          if (total.distance < 16) {
+            _last = event.position;
+            _lastTime = event.timeStamp;
+            return;
+          }
+          if (total.dx.abs() < total.dy.abs() * 1.35) {
+            _rejected = true;
+            return;
+          }
+          _horizontal = true;
+        }
+        final delta = event.position.dx - (_last?.dx ?? event.position.dx);
+        _last = event.position;
+        _lastTime = event.timeStamp;
+        if (delta != 0) widget.onUpdate(delta);
+      },
+      onPointerUp: (event) {
+        if (event.pointer != _pointer) return;
+        if (_horizontal && _last != null && _lastTime != null) {
+          final dt = event.timeStamp - _lastTime!;
+          final dx = event.position.dx - _last!.dx;
+          final seconds = dt.inMicroseconds / 1000000;
+          final velocity = seconds <= 0 ? 0.0 : dx / seconds;
+          widget.onEnd(velocity);
+        } else if (_horizontal) {
+          widget.onEnd(0);
+        }
+        _reset();
+      },
+      onPointerCancel: (event) {
+        if (event.pointer != _pointer) return;
+        if (_horizontal) widget.onCancel();
+        _reset();
+      },
+      child: widget.child,
     );
   }
 }
