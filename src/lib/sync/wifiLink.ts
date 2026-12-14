@@ -14,7 +14,25 @@ type SyncFrame =
   | { k: "peer"; connected: boolean }
   | { k: "open"; url: string }
   | { k: "wake" }
+  | { k: "replaced" }
   | { k: "reject"; message: string };
+
+/** Longest wait for one sync message before giving up. */
+const STEP_TIMEOUT_MS = 45_000;
+
+type LuckyGainBridge = { wifiToken?: () => Promise<string> };
+
+/** The desktop app's relay token; null in a plain browser tab. */
+export async function readWifiToken(): Promise<string | null> {
+  const bridge = (window as unknown as { luckygain?: LuckyGainBridge })
+    .luckygain;
+  if (!bridge?.wifiToken) return null;
+  try {
+    return await bridge.wifiToken();
+  } catch {
+    return null;
+  }
+}
 
 export async function readWifiInfo(): Promise<WifiInfo> {
   const response = await fetch(`http://127.0.0.1:${WIFI_SYNC_PORT}/info`);
@@ -32,6 +50,8 @@ export class WifiSyncLink {
   onPeer: ((connected: boolean) => void) | null = null;
   onOpenUrl: ((url: string) => void) | null = null;
   onDead: (() => void) | null = null;
+  /** Another LuckyGain window took over; do not reconnect from here. */
+  replaced = false;
 
   private constructor(socket: WebSocket) {
     this.socket = socket;
@@ -46,10 +66,10 @@ export class WifiSyncLink {
     });
   }
 
-  static connect(): Promise<WifiSyncLink> {
+  static connect(token: string): Promise<WifiSyncLink> {
     return new Promise((resolve, reject) => {
       const socket = new WebSocket(
-        `ws://127.0.0.1:${WIFI_SYNC_PORT}/sync?role=computer`,
+        `ws://127.0.0.1:${WIFI_SYNC_PORT}/sync?role=computer&token=${encodeURIComponent(token)}`,
       );
       const fail = () =>
         reject(
@@ -71,7 +91,7 @@ export class WifiSyncLink {
   }
 
   receive() {
-    return this.inbox.next();
+    return this.inbox.next(STEP_TIMEOUT_MS);
   }
 
   close() {
@@ -87,7 +107,15 @@ export class WifiSyncLink {
       return;
     }
     if (frame.k === "peer") {
+      // A dropped phone ends any sync in progress; a new one starts clean.
+      if (frame.connected) this.inbox.reset();
+      else this.inbox.fail(new Error("The phone disconnected."));
       this.onPeer?.(frame.connected);
+      return;
+    }
+    if (frame.k === "replaced") {
+      this.replaced = true;
+      this.inbox.fail(new Error("Wi-Fi sync moved to another LuckyGain window."));
       return;
     }
     if (frame.k === "reject") {

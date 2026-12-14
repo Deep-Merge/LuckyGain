@@ -52,7 +52,8 @@ class MessageInbox {
   void push(Map<String, dynamic> message) {
     if (_waiters.isNotEmpty) {
       _waiters.removeAt(0).complete(message);
-    } else {
+    } else if (message['t'] != 'error') {
+      // A late error from a sync that already ended must not break the next one.
       _items.add(message);
     }
   }
@@ -71,12 +72,22 @@ class MessageInbox {
     _items.clear();
   }
 
-  Future<Map<String, dynamic>> next() {
+  /// Waits for the next message; gives up after [timeout] so a lost
+  /// computer never leaves sync spinning.
+  Future<Map<String, dynamic>> next({Duration? timeout}) {
     if (_items.isNotEmpty) return Future.value(_items.removeAt(0));
     final failed = _failed;
     if (failed != null) return Future.error(failed);
     final waiter = Completer<Map<String, dynamic>>();
     _waiters.add(waiter);
-    return waiter.future;
+    if (timeout == null) return waiter.future;
+    final timer = Timer(timeout, () {
+      if (waiter.isCompleted) return;
+      _waiters.remove(waiter);
+      waiter.completeError(
+        const FormatException('The computer stopped answering. Tap Sync again.'),
+      );
+    });
+    return waiter.future.whenComplete(timer.cancel);
   }
 }

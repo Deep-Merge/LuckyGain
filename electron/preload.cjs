@@ -5,4 +5,5 @@ contextBridge.exposeInMainWorld("luckygain", {
     ipcRenderer.invoke("backup:save", { bytes, suggestedName }),
   helloAvailable: () => ipcRenderer.invoke("hello:available"),
   helloUnlock: () => ipcRenderer.invoke("hello:unlock"),
+  wifiToken: () => ipcRenderer.invoke("wifi:token"),
 });

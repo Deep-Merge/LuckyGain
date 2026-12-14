@@ -1,4 +1,13 @@
-import { readWifiInfo, WifiSyncLink, type WifiInfo } from "./wifiLink";
+import {
+  readWifiInfo,
+  readWifiToken,
+  WifiSyncLink,
+  type WifiInfo,
+} from "./wifiLink";
+import type { SyncCounts, SyncProgress } from "./protocol";
+import { syncConnectedPhone } from "./syncSession";
+
+export type SyncReport = { took: SyncCounts; peer: SyncCounts };
 
 type Listener = () => void;
 
@@ -8,6 +17,11 @@ class WifiHost {
   error: string | null = null;
   pendingUrl: string | null = null;
   link: WifiSyncLink | null = null;
+  /** Sync runs here, at app level, so the phone is answered on any page. */
+  syncing = false;
+  progress: SyncProgress | null = null;
+  report: SyncReport | null = null;
+  syncError: string | null = null;
 
   private listeners = new Set<Listener>();
   private stopped = true;
@@ -34,6 +48,47 @@ class WifiHost {
     this.phone = false;
   }
 
+  clearReport() {
+    this.report = null;
+    this.emit();
+  }
+
+  async sync(lead = true) {
+    const link = this.link;
+    if (!link || this.syncing) return;
+    this.syncing = true;
+    this.syncError = null;
+    this.report = null;
+    this.progress = {
+      phase: "compare",
+      title: "Comparing goods",
+      detail: "Looking for newer copies",
+      value: 0.08,
+    };
+    this.emit();
+    try {
+      this.report = await syncConnectedPhone(
+        link,
+        (progress) => {
+          this.progress = progress;
+          this.emit();
+        },
+        lead,
+      );
+    } catch (caught) {
+      const message =
+        caught instanceof Error ? caught.message : "Could not sync goods.";
+      this.syncError = message;
+      // Let the phone stop waiting too.
+      void link.send({ t: "error", message }).catch(() => {});
+    } finally {
+      this.syncing = false;
+      this.progress = null;
+      link.forgetPending();
+      this.emit();
+    }
+  }
+
   clearPending() {
     this.pendingUrl = null;
     this.emit();
@@ -45,17 +100,26 @@ class WifiHost {
 
   private async open() {
     try {
+      const token = await readWifiToken();
+      if (token === null) {
+        // Plain browser tab (e.g. the dev server): never compete with the app.
+        this.error = "Wi-Fi sync runs in the LuckyGain desktop app.";
+        this.emit();
+        return;
+      }
       const next = await readWifiInfo();
       if (this.stopped) return;
       this.info = next;
       this.error = null;
       this.emit();
-      const socket = await WifiSyncLink.connect();
+      const socket = await WifiSyncLink.connect(token);
       if (this.stopped) {
         socket.close();
         return;
       }
       this.link = socket;
+      socket.onInbound = () => void this.sync(false);
+      socket.onWake = () => void this.sync(true);
       socket.onPeer = (connected) => {
         if (this.stopped) return;
         this.phone = connected;
@@ -75,6 +139,11 @@ class WifiHost {
         if (this.stopped) return;
         this.link = null;
         this.phone = false;
+        if (socket.replaced) {
+          this.error = "Wi-Fi sync is open in another LuckyGain window.";
+          this.emit();
+          return;
+        }
         this.emit();
         this.retry = window.setTimeout(() => void this.open(), 1200);
       };

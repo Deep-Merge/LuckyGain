@@ -376,8 +376,11 @@ void _report(
   );
 }
 
+/// Longest wait for one sync message before giving up.
+const _stepTimeout = Duration(seconds: 45);
+
 Future<Map<String, dynamic>> _expect(GoodsSyncPeer link, String type) async {
-  final message = await link.inbox.next();
+  final message = await link.inbox.next(timeout: _stepTimeout);
   if (message['t'] == 'error') {
     throw FormatException('${message['message']}');
   }

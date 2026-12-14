@@ -209,7 +209,8 @@ export class MessageInbox {
   push(message: SyncMessage) {
     const waiter = this.waiters.shift();
     if (waiter) waiter(message);
-    else this.items.push(message);
+    // A late error from a sync that already ended must not break the next one.
+    else if (message.t !== "error") this.items.push(message);
   }
 
   fail(error: Error) {
@@ -223,14 +224,31 @@ export class MessageInbox {
     this.items = [];
   }
 
-  next(): Promise<SyncMessage> {
+  /** Start fresh after the other side reconnects. */
+  reset() {
+    this.items = [];
+    this.failed = null;
+  }
+
+  /** Waits for the next message; gives up after `timeoutMs` so a lost peer never hangs sync. */
+  next(timeoutMs = 0): Promise<SyncMessage> {
     if (this.items.length) return Promise.resolve(this.items.shift()!);
     if (this.failed) return Promise.reject(this.failed);
     return new Promise((resolve, reject) => {
-      this.waiters.push((value) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const waiter = (value: SyncMessage | Error) => {
+        if (timer !== undefined) clearTimeout(timer);
         if (value instanceof Error) reject(value);
         else resolve(value);
-      });
+      };
+      this.waiters.push(waiter);
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          const at = this.waiters.indexOf(waiter);
+          if (at >= 0) this.waiters.splice(at, 1);
+          reject(new Error("The phone stopped answering. Tap Sync again."));
+        }, timeoutMs);
+      }
     });
   }
 }

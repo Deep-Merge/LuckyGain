@@ -18,6 +18,12 @@ let phone = null;
 /** @type {import('node:http').Server | null} */
 let server = null;
 let code = "";
+/** Only the LuckyGain window may act as the computer (not browser tabs). */
+const appToken = crypto.randomBytes(16).toString("hex");
+
+export function wifiAppToken() {
+  return appToken;
+}
 
 export function lanAddresses() {
   const skip =
@@ -168,6 +174,10 @@ export function startWifiRelay() {
         rejectUpgrade(socket, "The computer side stays on this machine.");
         return;
       }
+      if (!launchedDirectly && url.searchParams.get("token") !== appToken) {
+        rejectUpgrade(socket, "Wi-Fi sync runs in the LuckyGain app.");
+        return;
+      }
       acceptUpgrade(req, socket, (peer) => attachComputer(peer));
       return;
     }
@@ -209,7 +219,10 @@ function close() {
 }
 
 function attachComputer(socket) {
-  computer?.destroy();
+  if (computer && computer !== socket) {
+    tell(computer, { k: "replaced" });
+    computer.destroy();
+  }
   computer = socket;
   socket.onclose = () => {
     if (computer !== socket) return;

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
-import { startWifiRelay } from "./wifiRelay.mjs";
+import { startWifiRelay, wifiAppToken } from "./wifiRelay.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -108,6 +108,7 @@ async function windowsHello(action) {
 
 ipcMain.handle("hello:available", async () => (await windowsHello("check")) === "available");
 ipcMain.handle("hello:unlock", () => windowsHello("unlock"));
+ipcMain.handle("wifi:token", () => wifiAppToken());
 
 ipcMain.handle("backup:save", async (event, payload) => {
   const suggested =

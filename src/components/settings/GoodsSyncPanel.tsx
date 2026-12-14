@@ -1,72 +1,29 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { Wifi } from "lucide-react";
 import { Panel, PanelTitle } from "@/components/ui/primitives";
 import type { SyncCounts, SyncProgress } from "@/lib/sync/protocol";
-import { syncConnectedPhone } from "@/lib/sync/syncSession";
 import { wifiHost } from "@/lib/sync/wifiHost";
 
 const btnPrimary =
   "pressable inline-flex h-10 items-center justify-center rounded-xl border border-[color-mix(in_srgb,var(--color-gold)_40%,transparent)] bg-[linear-gradient(180deg,color-mix(in_srgb,var(--color-gold-soft)_88%,white),color-mix(in_srgb,var(--color-gold-soft)_52%,white))] px-4 text-[12.5px] font-semibold text-[#7a5b1f] shadow-[inset_0_1px_0_rgb(255_255_255_/_0.75)] hover:border-[color-mix(in_srgb,var(--color-gold)_55%,transparent)] disabled:cursor-not-allowed disabled:opacity-45";
 
 export function GoodsSyncPanel() {
-  const syncing = useRef(false);
-  const follow = useRef<(lead?: boolean) => void>(() => {});
-  const [info, setInfo] = useState(wifiHost.info);
-  const [phone, setPhone] = useState(wifiHost.phone);
-  const [phase, setPhase] = useState<"idle" | "syncing">("idle");
-  const [report, setReport] = useState<{
-    took: SyncCounts;
-    peer: SyncCounts;
-  } | null>(null);
-  const [progress, setProgress] = useState<SyncProgress | null>(null);
-  const [error, setError] = useState<string | null>(wifiHost.error);
+  const [, setTick] = useState(0);
 
   useEffect(() => {
     wifiHost.start();
-    const syncHost = () => {
-      setInfo(wifiHost.info);
-      setPhone(wifiHost.phone);
-      if (wifiHost.error) setError(wifiHost.error);
-      if (wifiHost.link) {
-        wifiHost.link.onInbound = () => follow.current(false);
-        wifiHost.link.onWake = () => follow.current(true);
-      }
-    };
-    syncHost();
-    return wifiHost.subscribe(syncHost);
+    return wifiHost.subscribe(() => setTick((n) => n + 1));
   }, []);
 
-  async function sync(lead = true) {
-    const link = wifiHost.link;
-    if (!link || syncing.current) return;
-    syncing.current = true;
-    setError(null);
-    setReport(null);
-    setPhase("syncing");
-    setProgress({
-      phase: "compare",
-      title: "Comparing goods",
-      detail: "Looking for newer copies",
-      value: 0.08,
-    });
-    try {
-      const result = await syncConnectedPhone(link, setProgress, lead);
-      setPhase("idle");
-      setProgress(null);
-      setReport(result);
-    } catch (caught) {
-      setPhase("idle");
-      setProgress(null);
-      setError(caught instanceof Error ? caught.message : "Could not sync goods.");
-    } finally {
-      syncing.current = false;
-      link.forgetPending();
-    }
-  }
-  follow.current = (lead = true) => {
-    void sync(lead);
-  };
+  const info = wifiHost.info;
+  const phone = wifiHost.phone;
+  const phase = wifiHost.syncing ? "syncing" : "idle";
+  const progress = wifiHost.progress;
+  const report = wifiHost.report;
+  const error = wifiHost.syncError ?? wifiHost.error;
+  const sync = (lead = true) => void wifiHost.sync(lead);
+  const closeReport = useCallback(() => wifiHost.clearReport(), []);
 
   const address = info?.ips[0] ?? null;
 
@@ -104,7 +61,7 @@ export function GoodsSyncPanel() {
           type="button"
           className={btnPrimary}
           disabled={!phone || phase === "syncing"}
-          onClick={() => void sync(true)}
+          onClick={() => sync(true)}
         >
           {phase === "syncing" ? "Syncing…" : "Sync goods"}
         </button>
@@ -116,7 +73,7 @@ export function GoodsSyncPanel() {
       {error ? (
         <p className="mt-2 text-[12.5px] leading-relaxed text-coral">{error}</p>
       ) : null}
-      <SyncResultModal report={report} onClose={() => setReport(null)} />
+      <SyncResultModal report={report} onClose={closeReport} />
     </Panel>
   );
 }

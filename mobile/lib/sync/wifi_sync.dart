@@ -71,7 +71,12 @@ class WifiPhoneLink implements GoodsSyncPeer {
       );
       onReport?.call(outcome);
     } catch (error) {
-      onError?.call(wifiFailure(error));
+      final message = wifiFailure(error);
+      onError?.call(message);
+      // Let the computer stop waiting too.
+      try {
+        await send({'t': 'error', 'message': message});
+      } catch (_) {}
     } finally {
       _busy = false;
       _arming = false;

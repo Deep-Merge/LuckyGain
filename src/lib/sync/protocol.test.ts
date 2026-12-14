@@ -197,3 +197,22 @@ function couple() {
     },
   };
 }
+
+describe("MessageInbox", () => {
+  it("gives up after the timeout and keeps later messages", async () => {
+    const inbox = new MessageInbox();
+    await expect(inbox.next(20)).rejects.toThrow(/stopped answering/);
+    inbox.push({ t: "need", ids: [] });
+    await expect(inbox.next(20)).resolves.toEqual({ t: "need", ids: [] });
+  });
+
+  it("drops a stray error and recovers after reset", async () => {
+    const inbox = new MessageInbox();
+    inbox.push({ t: "error", message: "old" });
+    inbox.fail(new Error("gone"));
+    await expect(inbox.next()).rejects.toThrow("gone");
+    inbox.reset();
+    inbox.push({ t: "batch" });
+    await expect(inbox.next()).resolves.toEqual({ t: "batch" });
+  });
+});
