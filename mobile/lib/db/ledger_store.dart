@@ -227,12 +227,35 @@ class LedgerStore {
       ..addAll({for (final r in whomOptions) r.id: r.label});
   }
 
-  /// Called by sync with the computer's list.
+  /// Called by sync with the computer's list (newest edit wins).
   void saveWhomOptions(List<dynamic> incoming) {
     final db = _require();
     saveSyncedRecipients(db, incoming);
     _loadWhomOptions(db);
+    _emit();
   }
+
+  /// The phone's list, sent to the computer in the sync hello.
+  List<Map<String, Object>> whomForSync() => recipientsForSync(_require());
+
+  Map<String, int> whomUsageCounts() => whomUsage(_require());
+
+  void _editWhom(void Function(Database db) change) {
+    final db = _require();
+    change(db);
+    _loadWhomOptions(db);
+    _emit();
+  }
+
+  void addWhomOption(String label) => _editWhom((db) => addWhom(db, label));
+
+  void renameWhomOption(String id, String label) =>
+      _editWhom((db) => renameWhom(db, id, label));
+
+  void removeWhomOption(String id) => _editWhom((db) => removeWhom(db, id));
+
+  void moveWhomOption(String id, int direction) =>
+      _editWhom((db) => moveWhom(db, id, direction));
 
   Future<void> restore(Uint8List bytes) async {
     if (bytes.length < 16) {

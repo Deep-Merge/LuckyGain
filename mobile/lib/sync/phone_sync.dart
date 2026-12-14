@@ -197,11 +197,12 @@ Future<SyncOutcome> runPhoneSync({
     'v': syncVersion,
     'name': 'phone',
     'mtu': link.mtu,
+    'recipients': _phoneRecipients(store),
   }, 'hello');
   if (hello['v'] != syncVersion) {
     throw const FormatException('The computer is using a different sync version');
   }
-  // The computer owns the "for whom" list; keep the phone's copy in step.
+  // Both sides send their "for whom" list; the newest edit of each wins.
   final recipients = hello['recipients'];
   if (recipients is List && recipients.isNotEmpty) {
     try {
@@ -431,4 +432,12 @@ String _identity(Map<String, dynamic> item) {
     '${item['priceCents'] ?? ''}',
     '${item['forWhom'] ?? ''}'.trim().toLowerCase(),
   ].join('\t');
+}
+
+List<Map<String, Object>> _phoneRecipients(LedgerStore store) {
+  try {
+    return store.whomForSync();
+  } catch (_) {
+    return const [];
+  }
 }

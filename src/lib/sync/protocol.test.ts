@@ -138,6 +138,29 @@ describe("goods sync protocol", () => {
     expect(left.peer.inserted).toBe(1);
     expect(right.peer.inserted).toBe(1);
   });
+
+  it("hands each side the other's for-whom list", async () => {
+    const link = couple();
+    const mom = { id: "mom", label: "Mom", color: "#C98A9A", sortOrder: 4, active: true, updatedAt: "2026-12-14 09:00:00" };
+    const tom = { id: "tom", label: "Tom", color: "#8FA7C4", sortOrder: 5, active: true, updatedAt: "2026-12-14 10:00:00" };
+    const heard: Record<string, string[]> = {};
+    const side = (name: string, lead: boolean, mine: typeof mom) => ({
+      ...(lead ? link.left : link.right),
+      lead,
+      hello: { name, mtu: 185, recipients: () => [mine] },
+      onRecipients: (list: Array<{ id: string }>) => {
+        heard[name] = list.map((r) => r.id);
+      },
+      catalog: () => [],
+      records: () => [],
+      apply: async () => ({ inserted: 0, updated: 0, unchanged: 0, changes: [] }),
+    });
+    await Promise.all([
+      runGoodsSync(side("computer", true, mom)),
+      runGoodsSync(side("phone", false, tom)),
+    ]);
+    expect(heard).toEqual({ computer: ["tom"], phone: ["mom"] });
+  });
 });
 
 function item(record: SyncRecord): CatalogItem {

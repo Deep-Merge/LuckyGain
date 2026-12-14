@@ -35,6 +35,8 @@ export type SyncRecipient = {
   color: string;
   sortOrder: number;
   active: boolean;
+  /** SQLite datetime text; the newer edit of each person wins. */
+  updatedAt?: string;
 };
 
 export type SyncMessage =
@@ -43,7 +45,7 @@ export type SyncMessage =
       v: number;
       name: string;
       mtu: number;
-      /** Optional: the computer's "for whom" list, so the phone can label and pick. */
+      /** Optional: this side's "for whom" list; both sides merge, newest edit wins. */
       recipients?: SyncRecipient[];
     }
   | { t: "catalog"; goods: CatalogItem[]; cash?: Array<Record<string, unknown>> }
@@ -249,6 +251,8 @@ export type SyncSide = {
   lead: boolean;
   hello: { name: string; mtu: number; recipients?: () => SyncRecipient[] };
   onHello?: (mtu: number) => void;
+  /** The peer's "for whom" list from its hello, if it sent one. */
+  onRecipients?: (recipients: SyncRecipient[]) => void;
   catalog: () => CatalogItem[];
   cash?: () => Array<Record<string, unknown>>;
   records: (ids: string[]) => SyncRecord[];
@@ -282,6 +286,13 @@ export async function runGoodsSync(side: SyncSide): Promise<{
     throw new Error("The other side is using a different sync version");
   }
   side.onHello?.(hello.mtu);
+  if (Array.isArray(hello.recipients) && hello.recipients.length) {
+    try {
+      side.onRecipients?.(hello.recipients);
+    } catch {
+      // Labels can catch up next time; goods sync still goes ahead.
+    }
+  }
 
   report(progress, "compare", "Comparing goods", "Checking both lists", 0.2);
   const catalog = await exchange(

@@ -54,4 +54,45 @@ void main() {
     expect(whomLabel('mom'), 'Mom');
     db.close();
   });
+
+  test('phone edits survive sync; newer computer edits win', () {
+    final db = sqlite3.openInMemory();
+    ensureRecipientsTable(db);
+    db.execute("UPDATE goods_recipients SET updated_at = '2026-12-01 00:00:00'");
+
+    final added = addWhom(db, 'Aunt May');
+    expect(added.id, 'aunt_may');
+    expect(() => addWhom(db, 'aunt may'), throwsFormatException);
+    renameWhom(db, 'jackie', 'Jacqueline');
+    db.execute(
+      "UPDATE goods_recipients SET updated_at = '2026-12-10 00:00:00' WHERE id = 'jackie'",
+    );
+    removeWhom(db, 'chuck');
+    expect(() => removeWhom(db, 'me'), throwsFormatException);
+
+    // Computer: older Jackie edit (ignored), newer Family edit (wins), new Tom.
+    saveSyncedRecipients(db, [
+      {'id': 'jackie', 'label': 'Jackie', 'active': true, 'updatedAt': '2026-12-05 00:00:00'},
+      {'id': 'family', 'label': 'Home', 'active': true, 'updatedAt': '2026-12-12 00:00:00'},
+      {'id': 'tom', 'label': 'Tom', 'sortOrder': 9, 'active': true, 'updatedAt': '2026-12-12 00:00:00'},
+      {'id': 'me', 'label': 'Me', 'active': false, 'updatedAt': '2026-12-30 00:00:00'},
+    ]);
+    final byId = {for (final o in loadWhomOptions(db)) o.id: o};
+    expect(byId['jackie']!.label, 'Jacqueline');
+    expect(byId['family']!.label, 'Home');
+    expect(byId['tom']!.active, isTrue);
+    expect(byId['chuck']!.active, isFalse);
+    expect(byId['me']!.active, isTrue);
+    expect(byId['aunt_may']!.active, isTrue);
+
+    final sent = recipientsForSync(db);
+    expect(sent.firstWhere((r) => r['id'] == 'jackie')['updatedAt'],
+        '2026-12-10 00:00:00');
+
+    final order = [for (final o in loadWhomOptions(db)) if (o.active) o.id];
+    moveWhom(db, order[1], -1);
+    final after = [for (final o in loadWhomOptions(db)) if (o.active) o.id];
+    expect(after.first, order[1]);
+    db.close();
+  });
 }

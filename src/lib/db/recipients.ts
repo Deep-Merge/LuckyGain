@@ -229,10 +229,11 @@ export function moveRecipient(id: string, direction: -1 | 1): void {
   [order[i], order[j]] = [order[j]!, order[i]!];
   withTransaction(() => {
     order.forEach((rid, idx) => {
-      run(`UPDATE goods_recipients SET sort_order = ? WHERE id = ?`, [
-        idx,
-        rid,
-      ]);
+      run(
+        `UPDATE goods_recipients SET sort_order = ?, updated_at = datetime('now')
+         WHERE id = ? AND sort_order <> ?`,
+        [idx, rid, idx],
+      );
     });
   });
 }
@@ -247,19 +248,75 @@ export function recipientUsage(): Map<string, number> {
   return new Map(rows.map((r) => [r.w, r.n]));
 }
 
-/** For sync: what the phone needs to label and pick whoms. */
+/** For sync: this computer's stored list, with edit times for merging. */
 export function recipientsForSync(): Array<{
   id: string;
   label: string;
   color: string;
   sortOrder: number;
   active: boolean;
+  updatedAt: string;
 }> {
-  return listRecipients().map((r) => ({
+  return exec<RecipientRow & { updated_at: string }>(
+    `SELECT id, label, color, sort_order, active, updated_at
+     FROM goods_recipients ORDER BY sort_order ASC`,
+  ).map((r) => ({
     id: r.id,
     label: r.label,
     color: r.color,
-    sortOrder: r.sortOrder,
-    active: r.active,
+    sortOrder: r.sort_order,
+    active: r.active !== 0,
+    updatedAt: r.updated_at ?? "",
   }));
+}
+
+/**
+ * Merge the phone's list. A person is added when new here, and updated
+ * when the phone's edit is newer. Older phone apps send no edit time;
+ * then only people missing here are added.
+ */
+export function mergeSyncedRecipients(
+  incoming: ReadonlyArray<{
+    id?: unknown;
+    label?: unknown;
+    color?: unknown;
+    sortOrder?: unknown;
+    active?: unknown;
+    updatedAt?: unknown;
+  }>,
+): void {
+  const local = new Map(
+    exec<{ id: string; updated_at: string }>(
+      `SELECT id, updated_at FROM goods_recipients`,
+    ).map((r) => [r.id, r.updated_at ?? ""]),
+  );
+  withTransaction(() => {
+    for (const raw of incoming) {
+      if (!raw || typeof raw !== "object") continue;
+      const id = typeof raw.id === "string" ? raw.id.trim() : "";
+      const label = typeof raw.label === "string" ? raw.label.trim() : "";
+      if (!id || !label || RESERVED_IDS.has(id) || label.length > 40) continue;
+      const stamp = typeof raw.updatedAt === "string" ? raw.updatedAt.trim() : "";
+      const mine = local.get(id);
+      if (mine !== undefined && (!stamp || stamp <= mine)) continue;
+      const color =
+        typeof raw.color === "string" && /^#[0-9a-f]{6}$/i.test(raw.color)
+          ? raw.color
+          : "#B8A07E";
+      const order =
+        typeof raw.sortOrder === "number" && Number.isFinite(raw.sortOrder)
+          ? Math.trunc(raw.sortOrder)
+          : 0;
+      const active = raw.active === false && id !== DEFAULT_WHOM ? 0 : 1;
+      run(
+        `INSERT INTO goods_recipients (id, label, color, sort_order, active, updated_at)
+         VALUES (?, ?, ?, ?, ?, COALESCE(?, datetime('now')))
+         ON CONFLICT(id) DO UPDATE SET
+           label = excluded.label, color = excluded.color,
+           sort_order = excluded.sort_order, active = excluded.active,
+           updated_at = excluded.updated_at`,
+        [id, label, color, order, active, stamp || null],
+      );
+    }
+  });
 }

@@ -13,6 +13,7 @@ import '../sync/wifi_sync.dart';
 import '../theme/lg_colors.dart';
 import '../widgets/lg_motion.dart';
 import '../widgets/lg_widgets.dart';
+import 'whom_page.dart';
 
 class LedgerPage extends StatelessWidget {
   const LedgerPage({
@@ -54,6 +55,8 @@ class LedgerPage extends StatelessWidget {
         ),
         const SizedBox(height: 18),
         _SyncCard(store: store, lock: lock),
+        const SizedBox(height: 14),
+        WhomCard(store: store),
         const SizedBox(height: 14),
         _LockCard(lock: lock),
         const SizedBox(height: 14),

@@ -1,5 +1,5 @@
 import { applySyncedCash, applySyncedGoods } from "@/lib/db/client";
-import { recipientsForSync } from "@/lib/db/recipients";
+import { mergeSyncedRecipients, recipientsForSync } from "@/lib/db/recipients";
 import { readCashEntries, readSyncCatalog, readSyncRecords } from "./localGoods";
 import { runGoodsSync, type SyncMessage, type SyncProgress } from "./protocol";
 
@@ -18,6 +18,7 @@ export async function syncConnectedPhone(
     receive: () => link.receive(),
     lead,
     hello: { name: "computer", mtu: 23, recipients: recipientsForSync },
+    onRecipients: mergeSyncedRecipients,
     catalog: readSyncCatalog,
     cash: readCashEntries,
     records: readSyncRecords,
