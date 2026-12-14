@@ -18,3 +18,4 @@ release/**
 *.exe
 *.blockmap
 _docs
+_backups/
